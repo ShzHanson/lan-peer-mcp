@@ -1,6 +1,6 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M5 完成 = PLAN §8 的 DoD 达成**（2026-11-30）· 零依赖 · `node --test` **63 条（62 pass / 1 skipped：Windows 无 POSIX 权限位）** · 未发布、**目录仍不是 git 仓库**。
+> 状态：**M5.1 完成 · 已是 git 仓库**（2026-11-30）· 零依赖 · `node --test` **68 条（67 pass / 1 skipped：Windows 无 POSIX 权限位）** · 首个提交 `1cbc536` · 未发布 npm、未推远端。
 > 计划与决策见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 怎么跑
@@ -16,6 +16,20 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 - **`wg_summary()`**（leader-only，`lib/summary.mjs` 纯函数，一次计算同时出 `summaryText` + `stats`）：组名/ID/角色/当前阶段 → 组级计数（含待审批）→ 成员逐个（`name/status/lastSeenAt`）→ 任务总计数 + 每人 breakdown → 资源 `count/totalBytes` → 最近活动。**确定性**：同状态两次调用逐字相同（用例 + 变异都钉住），**不读时钟、不拼生成时间**；缺项写 `-`；不含路径/令牌/正文全文。
 - **`wg_stage_close(stageName, nextStage?)`**（leader-only）：快照 `<stateDir>/stages/<n>-<slug>.json`（0600，原名存文件 `name` 字段）、已完成任务打 `archived:true`（不删）并移出活动视图、`nextStage` 记进 `wg.json.currentStage`；广播 `POST /v1/wg/stage`（签名 + 信封），成员落 `stages.jsonl` 并在 `wg_status.workGroup.lastStage` 可见；**送不到逐个记 `delivered:false`，不阻断收尾**。
 - **M4 边界① 已修**：owner 是 leader 自己时，`/v1/wg/resource-request` 回本机 listening endpoint（`req.socket.localAddress` → `LAN_PEER_MCP_HOST` → `127.0.0.1`）+ 照签令牌，**没有**把 leader 塞进 peers。
+
+## 已完成（M5.1）—— 离线补收阶段
+
+- 心跳回包新增 `stage` 字段：仅当成员 `sinceStage < lastClosedStage.index` 才下发 `{index,name,closedAt,summaryText}`，否则 `null`；**老客户端不发 `sinceStage` 按 0 处理**，照样能收到。
+- 成员收到后**按 index 幂等**落盘：`stages.jsonl` 只记 `{index,name,closedAt}`，`summaryText` 另存 `stages/<n>-<slug>.txt`（`wx`，已存在不覆盖）；`wg_status.workGroup.lastStage` 随之更新。
+- `summaryText` 上限 4 KB，按**字节**截断并回退到码点边界（不切 UTF-8），末尾加 `…(truncated)`；`wg.json` 读入时也会对老/手改文件做同样钳制。
+- 在线广播路径一行未改，补发是**追加通道**。
+
+## 仓库与分发
+
+- **已是 git 仓库**（`main`），首个提交 `1cbc536`，38 个跟踪文件；`.gitignore` 忽略 `node_modules/ *.log .tmp/`。
+- 提交身份沿用 lan-peers 的本地配置（`ShzHanson <ShzHanson@users.noreply.github.com>`）。
+- `INSTALL.md`：MCP 客户端挂载说明（ZCode 表单/JSON 两种写法、Claude Desktop、环境变量、冒烟测试、安全提示、排错表）；已加入 `package.json` 的 `files`。
+- `npm pack --dry-run` → **22 个文件**（含 `INSTALL.md` 与全部 `lib/`、`mcp/`）；按文档写的冒烟测试实测通过（3 帧、每帧可解析）。
 
 ## DoD 对照（PLAN §8）
 
