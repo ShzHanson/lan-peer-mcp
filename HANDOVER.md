@@ -43,6 +43,14 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 
 - `lib/wg-client.mjs` 的 `buildEndpoint`：IPv6 字面量加方括号、`::1` 归一成 `127.0.0.1`。修的是「同机用 localhost 连过之后，leader 记下 `::1`，此后阶段广播/派工/资源取用静默 `delivered:false`」。回归用例已加（`test/transport.test.mjs`）。
 
+## 本机安装记录（0.0.2-alpha，2026-11-30）
+
+- 打包：`npm pack` → `dist/lan-peer-mcp-0.0.2-alpha.tgz`（75,841 B / 26 files，含 `cordis.patch.yml`）。
+- 安装：解包到 `C:\tools\lan-peer-mcp`（旧版先改名为 `C:\tools\lan-peer-mcp.bak-<ts>`，未删除）。
+- 验证：装完的副本单跑 `wg_status` → `version=0.0.2-alpha`、`transport.listening=true`、20 个工具（`wg_leave`/`wg_disband`/`wg_transfer_leader` 都在）。
+- **注意**：ZCode 里那个正在跑的实例仍持有旧代码（进程内存），需**重启 ZCode** 才会用上新装的文件；状态目录 `~/.lan-peer-mcp` 未动，所以 `instanceId` 保持不变。
+- 版本号从 `0.0.1-alpha` 提到 `0.0.2-alpha`（`package.json` + `mcp/protocol.mjs` 的 `SERVER_VERSION` + `test/stdio.test.mjs` 两处断言同步；断言只换版本字面量，未放宽）。
+
 ## 双面化：一份代码，两个入口（2026-11-30）
 
 - **为什么**：桌面 DSH 无法经 `dsh-mcp-client` 加载外部 MCP server（该 profile 由 Electron 独占管理，`dsh plugin --profile desktop` 直接拒绝）。用户拍板：不做 spawn 子进程的桥，让 lan-peer-mcp **自己就是 DSH 插件**。

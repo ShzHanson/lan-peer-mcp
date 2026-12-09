@@ -1,0 +1,9 @@
+# lan-peer-mcp bundle patch: 把 DSH 插件面插进插件花名册。
+# MCP 面（mcp/server.mjs）不经过这里 —— 它由 MCP 客户端直接拉起。
+- insert:
+    - id: mcp-lan-peer
+      name: lan-peer-mcp
+      config:
+        port: 7789
+        host: '0.0.0.0'
+        stateDir: 'C:/Users/user/.lan-peer-mcp-dsh'
