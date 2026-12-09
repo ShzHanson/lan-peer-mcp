@@ -1,0 +1,21 @@
+{
+  "name": "lan-peer-mcp",
+  "version": "0.0.1-alpha",
+  "type": "module",
+  "description": "Zero-dependency MCP stdio server for lan-peer work groups (M0 scaffold)",
+  "bin": {
+    "lan-peer-mcp": "mcp/server.mjs"
+  },
+  "files": [
+    "mcp",
+    "lib",
+    "README.md",
+    "INSTALL.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

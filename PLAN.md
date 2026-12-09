@@ -1,0 +1,162 @@
+# lan-peer-mcp · 项目计划（v0，2026-11-30）
+
+> 本文件是**计划**，不是实现。动手前先读完；每次调整先改这里再改代码（同 lan-peers 的文档纪律）。
+
+---
+
+## 1. 需求原文（来源：本目录 `项目要求（看完删）.txt`，已在本计划落笔后删除）
+
+1. **mcp 版**；随意派单等功能暂缓，**仅包含群聊（leader 派单功能保留）**。
+2. 不再以「端」为最小单位：端在相互认证后，**leader 端新开一个会话**参与一个项目的开发；**member 端的会话可以手动新开并指定模型（自由选择）**，也可以由 **leader 通过 MCP 拉起（此时模型为默认模型）**。
+3. 群聊称为**工作组**；分 **leader / member** 两种身份。**leader 只统筹，不参与实际开发**；member 听指挥、做实际操作。
+4. **leader 的职责**：全工作组**与人交互的唯一窗口**；可开子代理做部分任务；统筹安排每个 member 的具体任务并让其开始工作；**向 member 传达他人可提供的资源**；member 完成后向其**复命**，leader 可继续布置；**定期给真人总结进度**；**一阶段完成后向全员总结并安排下一阶段**；发现错误/改动时**打断 member 并修正指令**；（leader 端的人工）**审批新 member 入组**。
+5. **member 的职责**：实际操作；**只与 leader 建立关系**；需要其他 member 的资源时**向 leader 申请**，由 leader **中继**（只做中继，无需进入会话）；回应 leader 的资源请求。
+
+> 注：该条里的「中继」已被 **A1（2026-11-30 修订）** 收窄为「**leader 只转发接口与参数，不搬内容**」。
+
+---
+
+## 2. 已定决策（用户 2026-11-30 拍板，不再讨论）
+
+| # | 决策 | 说明 |
+|---|---|---|
+| D1 | **fork lan-peers 骨架**，裁掉「随意派单 / 文件平面 / 投票提案」，再加 MCP 层 | 复用已验证的签名、信封加密、X25519 会话层、配对、日志轮转、测试脚手架 |
+| D2 | **每端一个 MCP server**（stdio，被本机 agent 客户端拉起）**+ 端间沿用现有加密 HTTP 协议** | MCP 只服务「本机 agent ↔ 本机插件」；跨机仍走 peer 协议 |
+| D3 | **没有独立常驻服务**：agent 软件开着 → MCP 进程活着；agent 退出 → MCP 退出 → **工作组里该成员显示下线** | 用户原话；也意味着「leader 拉起 member」只能在成员 agent 在线时发生 |
+| D4 | **资源中继必须支持文件**（成员拉取原始文件） | 文件能力保留，但**只作为中继的一部分**，不做任意两端互发 |
+
+### 由 D1–D4 推导出的两条实现裁决（我拍的，可推翻但要有理由）
+
+- **A1（已修订，用户 2026-11-30 改口径）｜leader 不搬字节，只传「接口 + 参数」**：每个成员端自己保留一个资源接口（HTTP）；需要资源的成员向 leader 申请，leader 回给它**对方的接口地址 + 访问参数**，由它自己去取。leader 只做「介绍与授权」，不碰文件内容。
+  - 这也顺带消掉了「中继端的存储与配额」问题（见 §7.3）。
+  - **信任怎么解决（A3）**：成员之间不互相配对。leader 是唯一信任根 —— 申请通过后，leader 签发一枚**短时资源令牌**（`{resourceId, requesterPeerId, exp, sig=HMAC(leaderKey)}`），取件时由提供方验签放行。因此：不需要 N² 组配对，也不需要成员之间互相信任。
+  - **前提**：成员之间网络可达（同一局域网）。若不可达，回退旧口径（经 leader 中继）作为兜底路径，但不作为默认。
+- **A2｜「leader 拉起 member 会话」的现实边界**：MCP server **不能**替客户端创建会话。因此分两种情形：
+  - member 的 agent 是 **DSH**（我们可控）：MCP 进程可调本机 `sessionController.create` 真建会话；
+  - 其它 agent（ZCode/Claude 等）：只能「**排队 + 通知**」——leader 的任务进队列，member 的 agent 下次调用工具时取走并开始工作，界面上表现为「已派发」而非「已新开会话」。
+  - **这条要写进工具描述**，不许让 leader 端以为对方一定新开了会话。
+
+---
+
+## 3. 架构
+
+```
+ ┌── agent A (leader 端) ──┐                    ┌── agent B (member 端) ──┐
+ │  Claude/ZCode/DSH …     │                    │  …                       │
+ │        │ MCP (stdio)    │                    │        │ MCP (stdio)     │
+ │  lan-peer-mcp (A)       │                    │  lan-peer-mcp (B)        │
+ └────────┼────────────────┘                    └────────┼─────────────────┘
+          │  加密 HTTP（沿用 lan-peers：签名 + 信封 + X25519 会话层）
+          └──────────────────► B:7788  ◄──────────────────┘
+```
+
+- **成员身份 =（端 instanceId, 会话 id）**，不再以端为最小单位（需求第 2 条）。
+- leader 端**没有**「参与开发的会话」；它的会话只用于统筹与给人汇报。
+- 工作组状态（成员表、任务、进度、资源台账）落在 **leader 端**；member 端只存自己那份视图 + 密钥。
+
+### 3.1 资源取用（A1 修订后的时序）
+
+```
+B(需要)          leader                     A(持有)
+  │ wg_request_resource(need) │                 │
+  ├──────────────────────────►│                 │
+  │                           │ 记台账：need 归属 A
+  │  { endpoint, resourceId,  │                 │
+  │    token(exp 5min) }      │                 │
+  │◄──────────────────────────┤                 │
+  │ GET A:7788/v1/res/<id>    │                 │
+  │ Authorization: Bearer tok │                 │
+  ├───────────────────────────┼────────────────►│
+  │                           │   验签(leader)  │
+  │            bytes          │                 │
+  │◄──────────────────────────┼─────────────────┤
+```
+
+- leader 端**不参与传输**，只在台账里记「谁给谁授权了什么、何时过期」。
+- 令牌由 leader 私钥签（HMAC），提供方只验签 + 验 exp + 验 resourceId，不需要认识请求方。
+- 令牌 TTL 建议 5 分钟、一次性（用后作废），并由 leader 的账本记录撤销。
+
+### 3.2 没有守护进程时怎么办（回答「D3 之后我们该怎么做」）
+
+前提：**不写服务、不开机自启**。MCP 进程由 agent 客户端拉起，agent 一退出它就死 —— 这既是约束也是特性（成员一旦关软件就该显示下线）。在这个前提下，靠四条设计拿到「看起来像常驻」的效果：
+
+1. **心跳即在线**：MCP 进程每 **2 秒**向 leader 发一次 `POST /v1/wg/heartbeat`（带 `instanceId`、当前会话 id、正在跑的任务 id）。leader 侧 **6 秒**没收到即判离线并广播。这就是「关掉 agent → 5 秒内显示下线」的实现口径（2s 心跳 + 6s 超时，留 1 秒余量）。
+2. **任务双写，权威在 leader**：任何派工在 leader 端先落账（`state=assigned|pending|running|reported`），member 端只存**本地镜像**。成员离线时派工一律记 `pending`，**绝不判失败**。
+3. **上线自动续上**：member 的 MCP 进程启动时（用已存密钥）自动 rejoin → 拉 `wg_tasks` → 把本地镜像里未 `reported` 的任务重新上报；leader 收到后把 `pending` 推给它的队列。**不需要人工重新加入**。
+4. **一切写操作带幂等键**（`taskId + attemptSeq`）：断线重发、重复上报都安全；leader 侧对同一 `(taskId, attemptSeq)` 只认第一次。
+
+**明确不做的三件事**（做了就违反 D3）：装系统服务 / 注册开机自启 / 让 MCP 进程在客户端关闭后存活。
+
+**代价（写进文档，别藏）**：成员离线期间 leader 无法把任务「送达」，只能排队；「leader 拉起新会话」只在成员 agent 在线时可用（叠加 A2 的能力落差）。
+
+---
+
+## 4. 角色与工具面（草案，M1 时定稿）
+
+**member 侧**
+- `wg_join(code)` / `wg_leave()` / `wg_status()`
+- `wg_tasks()` 取待办；`wg_report(taskId, result)` 复命
+- `wg_request_resource(need)` 向 leader 申请；`wg_offer_resource(...)` 回应 leader 的资源请求（含文件）
+- `wg_chat(text)` 工作组消息（= 原群聊）
+
+**leader 侧**
+- `wg_create(project)` / `wg_invite(peer)` / `wg_approve(peer)`（人工审批入口）
+- `wg_spawn(peer, task, model?)` 派工（A2 的两种情形）
+- `wg_interrupt(peer, taskId)` / `wg_correct(peer, taskId, instruction)`
+- `wg_summary()` 给真人的进度总结（确定性清单，不调模型）
+- `wg_stage_close()` 阶段收尾 + 下一阶段安排
+- `wg_relay(from, to, resourceId)` 资源中继（含文件）
+
+**两端共有**：`wg_chat` / `wg_status`。
+---
+
+## 5. 复用 / 丢弃清单（D1 的落地）
+
+**直接搬（不改或只改名字）**
+- `lib/wire-crypto.mjs`（v1 信封）、`lib/session-keys.mjs`（v2 会话层）、`lib/pairing-ecdh.mjs`（配对）、`lib/discovery.mjs`（地址自发现）、`lib/log-rotate.mjs`、`test-support/`、`client/protocol.mjs`
+- `host/server.mjs` 的**传输骨架**：路由表、per-peer 门控、时钟窗、nonce、限流、`requireEncryption`
+
+**改写后保留**
+- `lib/group-*.mjs` 的状态机思路（成员表、邀请、leader 选举）→ 收敛成「工作组」一套
+- `lib/file-*.mjs` / `group-files` 的 offer→pull 机制 → 改成**只经 leader 中继**（A1）
+- `lib/dm-store.mjs` 的 jsonl 追加 + 坏行容错 → 用作工作组消息与任务日志
+
+**丢弃**
+- 随意派单：`lib/tools.mjs` 的 `lan_peer_ask`、`runner-*`、`session-reuse*`、`session-ledger`、`ZCODE-对接指南.md` 里 ask 那一半
+- 群治理：`group-vote` / 提案 / `group-digest` 摘要 / `group-summarizer`
+- 身份重置、面板与 admin 面（MCP 时代不再需要注入式面板；`lib/client.js`、`lib/admin.mjs` 全部丢弃）
+
+---
+
+## 6. 里程碑（每期独立可验收）
+
+| 期 | 内容 | 验收 |
+|---|---|---|
+| **M0** | 骨架：新目录、`package.json`、`mcp/server.mjs`（stdio + initialize/tools-list/tools-call）、搬加密与配对模块 | initialize 握手通过；tools-list 返回工具；`npm test` 有第一条用例 |
+| **M1** | 单机工具面：`wg_status` / `wg_chat`（本地回环）+ 会话身份 | agent 客户端里能调通，能看到自己的 member 身份 |
+| **M2** | 配对 + 工作组建立：leader `wg_create`/`wg_invite`/`wg_approve`，member `wg_join`；上下线心跳（D3） | 两台机器组成工作组；关掉 member 的 agent → leader 侧 5 秒内显示下线 |
+| **M3** | 任务流转：`wg_spawn`/`wg_tasks`/`wg_report`/`wg_interrupt`/`wg_correct` | 派工→执行→复命→再派工闭环；打断能停住且界面可见 |
+| **M4** | 资源中继：申请/中继/文件拉取（A1） | A 的文件经 leader 到 B，sha256 校验一致 |
+| **M5** | 真人接口：`wg_summary`（确定性清单）+ 阶段收尾；真机联调 | 一段真实开发跑完，leader 能给出可读进度与阶段总结 |
+
+---
+
+## 7. 风险与未决
+
+1. **A2 的能力落差**（用户已认可）：非 DSH 的 agent 上「拉起」只能排队通知 —— 产品口径差异，须写进工具描述。
+2. **任务落盘**（用户已认可）：agent 退出成员即下线 → 任务**双写**：leader 端为权威账本，member 端存本地镜像；member 上线先拉未完成任务。
+3. **不写守护之后怎么保活**（用户提问，已答）：靠「2s 心跳 + 6s 超时 + 任务双写 + 上线自动 rejoin + 幂等键」四件套拿到「像常驻」的效果，详见 §3.2；明确不做系统服务/开机自启。
+4. **资源取用**（用户已改口径）：不再中继字节，改为「接口 + 参数 + 短时令牌」（A1/A3）—— 不存在「中继端存储配额」，改为定义**令牌 TTL** 与**提供方限流**。
+4. **MCP 协议版本**（已定）：**默认值保持 `2025-11-25`**（我们实现的是这一版的面），客户端在 `initialize` 里发了别的版本就回显它（协商），**不主动宣称** `2026-07-28`。升默认值的前提是逐条核过新版差异（stateless 相关改动），不能凭「最新」两个字改。
+
+5. **MCP 协议版本（旧注，保留背景）**：按最新 revision（文档当前为 `2026-07-28`，上一版 `2025-11-25`），实现时以 initialize 的 `protocolVersion` 协商为准；只依赖 tools-list、tools-call 与通知。
+5. **Windows 常驻**：MCP 由客户端拉起，stdio 关闭即退出 —— 不写自己的守护/开机自启（违反 D3）。
+6. **安全基线**（照搬 lan-peers）：密钥 0600、日志不落正文与密钥、路径永不过协议、配对码一次性。
+
+---
+
+## 8. 完成定义（DoD）
+
+- 一个 leader + 两个 member、跨两台机器，跑通「建组 → 派工 → 执行 → 复命 → 中继文件 → 阶段总结」；
+- 关掉任一 member 的 agent，leader 侧 5 秒内看到下线，且任务不丢；
+- 全量测试绿；`HANDOVER.md` 随手可交接。

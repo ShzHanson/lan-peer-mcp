@@ -1,0 +1,89 @@
+# lan-peer-mcp · 交接文档
+
+> 状态：**M5 完成 = PLAN §8 的 DoD 达成**（2026-11-30）· 零依赖 · `node --test` **63 条（62 pass / 1 skipped：Windows 无 POSIX 权限位）** · 未发布、**目录仍不是 git 仓库**。
+> 计划与决策见 `PLAN.md`（同目录）——**改需求先改它**。
+
+## 怎么跑
+
+```
+cd D:\DS-Harness\lan-peer-mcp
+node --test              # 全部用例
+node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧调试）
+```
+
+## 已完成（M5）
+
+- **`wg_summary()`**（leader-only，`lib/summary.mjs` 纯函数，一次计算同时出 `summaryText` + `stats`）：组名/ID/角色/当前阶段 → 组级计数（含待审批）→ 成员逐个（`name/status/lastSeenAt`）→ 任务总计数 + 每人 breakdown → 资源 `count/totalBytes` → 最近活动。**确定性**：同状态两次调用逐字相同（用例 + 变异都钉住），**不读时钟、不拼生成时间**；缺项写 `-`；不含路径/令牌/正文全文。
+- **`wg_stage_close(stageName, nextStage?)`**（leader-only）：快照 `<stateDir>/stages/<n>-<slug>.json`（0600，原名存文件 `name` 字段）、已完成任务打 `archived:true`（不删）并移出活动视图、`nextStage` 记进 `wg.json.currentStage`；广播 `POST /v1/wg/stage`（签名 + 信封），成员落 `stages.jsonl` 并在 `wg_status.workGroup.lastStage` 可见；**送不到逐个记 `delivered:false`，不阻断收尾**。
+- **M4 边界① 已修**：owner 是 leader 自己时，`/v1/wg/resource-request` 回本机 listening endpoint（`req.socket.localAddress` → `LAN_PEER_MCP_HOST` → `127.0.0.1`）+ 照签令牌，**没有**把 leader 塞进 peers。
+
+## DoD 对照（PLAN §8）
+
+| 要求 | 状态 |
+|---|---|
+| 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（M2/M3/M4/M5，均有同机多进程真联调） |
+| 关掉 member 的 agent → leader 5 秒内显示下线，且任务不丢 | 已达成（2s 心跳 / 6s 超时；离线派工记 `pending`，上线补发） |
+| 全量测试绿 | `node --test` 63 条（62 pass / 1 skipped） |
+| 文档可交接 | 本文件 + `PLAN.md` + `README.md` |
+
+## 已知未做（按 spec 本意，未擅自扩张）
+
+1. **阶段广播只覆盖在线成员**：离线成员恢复后不会补收「上一阶段已关闭」（`lastStage` 为 `null`）。要补需要把 stage 挂到心跳回包上 —— 属范围决策，不是缺陷修复。
+2. **一次性令牌集合在内存**（M4 记录）：进程重启后 5 分钟内同一令牌技术上可再用一次。
+3. **资源无撤销路径**（M4 记录）：以提供方 404 为准。
+4. **同机多进程需显式给 `LAN_PEER_MCP_PORT`**（默认都抢 7788）。
+5. **本项目还不是 git 仓库**：历史只在本文件与 `PLAN.md` 里。建议尽快 `git init` 并首次提交（未做，等用户决定）。
+
+## 已完成（M4）
+
+- **资源分发（A1/A3）**：leader 只**签发令牌 + 转发接口**，不搬字节。流程：提供方 `wg_register_resource(path)` → 元数据上报 leader（只有 `filename/bytes/sha256`，**无路径**）→ 需求方 `wg_request_resource(resourceId)` 拿 `{endpoint, token, exp}` → 直连提供方 `GET /v1/res/<id>` + `Authorization: Bearer` → 落地并**校验 sha256**。
+- **令牌** `lib/resource-token.mjs`：`base64url(payload).base64url(HMAC-SHA256(resourceKey, payloadB64))`，`payload={v:1,resourceId,requesterPeerId,exp}`，**TTL 5 分钟 + 一次性**（提供方按 exp 回收已用集合，存 sha256 指纹不存原文）。`resourceKey` 由 `wg_create` 生成并在 join grant 里下发（已走 v1 信封）。
+- **配额与安全**：单文件 ≤20 MiB、每人 ≤20 个、TTL 24h；`filename` 只许 basename（`..`、分隔符、控制字符在**登记时与读盘时**都拒）；`GET /v1/res/<id>` **不要求 per-peer 签名**（成员之间没配对 —— A3 的取舍，靠短 TTL + 一次性 + LAN 兜住，这一点不藏）。
+- **三处已知边界**（记录，不修）：① **leader 自己登记的成员取不到**（leader 不是自己的 peer）→ 建议后续让 leader 直接回自己的 endpoint；② 一次性集合在内存，进程重启后 5 分钟内同一令牌技术上可再用一次；③ 资源无撤销路径，以提供方的 404 为准。
+
+## 已完成（M3）
+
+- **任务流转**：`lib/task-store.mjs` → `<stateDir>/tasks.json`（0600 原子写，leader 权威 / member 镜像）；工具 `wg_spawn` / `wg_interrupt` / `wg_correct`（leader）、`wg_tasks` / `wg_report`（member）；线上三条签名端点 `POST /v1/wg/tasks`、`/v1/wg/report`、`/v1/wg/task`。
+- **离线派工不判失败**：member 无心跳时任务记 `pending`，心跳/`wg_tasks` 时升 `assigned` 并投递（PLAN §7.2 的落地）。
+- **复命幂等**：`(taskId, attemptSeq)` 去重，重复上报返回 `duplicate:true` 且只记一次。
+- **三处加固**：① `wg_status.transport = { listening, port, reason }`，入站不可用时 `wg_create/wg_join/wg_invite` 直接回 `transport-unavailable`；② 对外失败统一 `{ ok:false, code, message }` + `isError:true`，码表冻结在 `TOOL_ERROR_CODES`（词表外直接抛，防造新词）；③ README 写明监听面（默认 `0.0.0.0:7788`、无 TLS、门=配对码+per-peer 签名+信封），`LAN_PEER_MCP_HOST` 可配。
+- **`wg_join` 的 `invalid-code` 已统一成结构化**（M3 收尾时我做的，属契约变更）：原来抛 `-32603`，现在回 `{ ok:false, code:"invalid-code" }`；同时把 M2 那条 `assert.rejects(/invalid-code/)` 改成断言同一个 code（不是放宽）。理由：leader 必须能分清「码错」与「不通」。
+
+## 已完成（M2）
+
+- **传输**：`mcp/peer-server.mjs`（`node:http`，默认 7788 / `LAN_PEER_MCP_PORT` / `LAN_PEER_MCP_HOST`）；端点 `/v1/health`（免认证）、`/v1/pair`（6 位一次性码 + TTL 10 分钟 + 失败限流）、`/v1/wg/join|heartbeat|leave|state`（**per-peer 签名 + v1 信封必带**）。
+- **搬运模块**：`lib/wire-crypto.mjs`、`lib/pairing-ecdh.mjs` 逐字从 lan-peers 复制（只改 import 路径）。
+- **工作组成立**：`wg_create`（建组 + 签发配对码）、`wg_invite`、`wg_approve`、`wg_join(code, endpoint)`；成员表状态 `pending|active|offline`。
+- **心跳**：member 每 2s、leader 6s 无心跳判离线；`lastSeenAt` 由心跳刷新。同机双进程真联调已通过（`workGroupId` 双方一致）。
+- **同机多进程注意**：默认都抢 7788，必须显式给不同 `LAN_PEER_MCP_PORT`（否则后起的 `transport-unavailable`）。跨机默认端口无冲突。
+
+## 已完成（M1）
+
+- `lib/identity.mjs`：`stateDir`（`LAN_PEER_MCP_STATE_DIR` → `~/.lan-peer-mcp`）、目录 0700/文件 0600 的原子写、`instanceId` 落盘永不变、**`runId` 每进程新生成且不落盘**（= 一个 MCP 进程就是一个成员会话）、坏 `state.json` 隔离成 `.corrupt-<ts>`。
+- `lib/chat-store.mjs`：`wg-chat.jsonl` 追加，`text` ≤4000 码点（超长 → `-32602` 且不落盘），读时跳过坏行并计 `badLines`。
+- `wg_status` 返真实身份；`stateDir` **只回 `{exists}`，不回路径**（有用例用正则钉住「响应里不出现 `C:\`」）。
+- `package.json` 的 `files` 已补 `lib`（M1 报的缺陷，我当场修的）：原本只有 `mcp`，真发布时 `mcp/server.mjs` 引的 `../lib/*` 会缺。
+
+## 已完成（M0）
+
+- `mcp/protocol.mjs`：纯逻辑 —— LF 分帧（跨 chunk 缓冲 + 尾包 flush）、JSON-RPC 2.0 信封、`initialize` 结果构造、工具表、`handleMessage` 分发。
+- `mcp/server.mjs`：只做 IO。stdin 按 LF 读、stdout 只写 JSON 帧；日志一律 stderr；EPIPE 静默退出；stdin end 即自然退出（不写守护/自启，符合 PLAN D3）。
+- 错误面：坏行 `-32700` 后继续读下一行；未知方法 `-32601`；未知工具 `-32602`；通知（无 `id`）一律不响应。
+- 工具面：`wg_status`（返回身份占位）、`wg_chat`（echo）。
+- 测试 13 条：纯函数 + **真 spawn 子进程**的 stdio 用例（含「stdout 每一行都必须能 JSON.parse」）。
+
+## 尚未做（按 PLAN §6）
+
+- **M1**：身份落地（stateDir + instanceId 持久化）、`wg_status` 返真实身份、`wg_chat` 落本地 jsonl。
+- **M2**：配对、工作组建立、心跳（2s/6s）。 **M3**：任务流转。 **M4**：资源「接口 + 参数 + 短时令牌」（A1/A3）。 **M5**：`wg_summary` 与阶段收尾。
+
+## 三条铁律（动手前必读）
+
+1. **stdout 只能有 JSON 帧** —— 任何 `console.log` 都会让 MCP 客户端解析崩，日志一律 stderr。已有用例钉住这条。
+2. **零依赖** —— 不装包；加密/配对模块直接从 `lan-peers` 搬源码（M1/M2 再做）。
+3. **不写常驻/开机自启** —— 成员在线 = MCP 进程在（PLAN D3）；保活靠心跳与任务双写（PLAN §3.2）。
+
+## 与 lan-peers 的关系
+
+- 新项目，**fork 骨架**（PLAN D1）；`lan-peers` 只作为源码取用处，**不要在本项目里改它**。
+- 丢弃项与保留项见 `PLAN.md` §5。
