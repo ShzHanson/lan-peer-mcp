@@ -1,6 +1,6 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M5.1 完成 · 已是 git 仓库**（2026-11-30）· 零依赖 · `node --test` **68 条（67 pass / 1 skipped：Windows 无 POSIX 权限位）** · 首个提交 `1cbc536` · 未发布 npm、未推远端。
+> 状态：**M5.1 完成 · 已开源**（2026-11-30）· 零依赖 · `node --test` **68 条（67 pass / 1 skipped：Windows 无 POSIX 权限位）** · 远端 **https://github.com/ShzHanson/lan-peer-mcp**（public）· 未发布 npm。
 > 计划与决策见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 怎么跑
@@ -25,6 +25,13 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 - 在线广播路径一行未改，补发是**追加通道**。
 
 ## 仓库与分发
+
+- **公开仓库**：https://github.com/ShzHanson/lan-peer-mcp （`main` = 本文件所在提交）。
+- **本机安装（已做）**：`npm pack` → `dist/lan-peer-mcp-0.0.1-alpha.tgz`（22 文件）→ 解包到 `C:\tools\lan-peer-mcp`；ZCode CLI 配置写进 `~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]`（`type: stdio`、`command: node`、`args: [C:\tools\lan-peer-mcp\mcp\server.mjs]`）。桌面端若设置里没显示，用 UI 加一次即可（值同上）。
+- **公开前的隐私检查（实测，不是声明）**：`git grep` 扫私有 IP / 主机名 / 个人标识 / 凭据形态 / 私钥块 → 0 命中；唯一命中的 `C:\tools\...` 与 `C:\Users\tester\...` 是文档占位与测试夹具。另把 HANDOVER 里那行内部提交身份删掉了。发布后**重新 clone 到临时目录再扫一遍**：干净，且 68 条测试在 clone 上照样 67 pass / 1 skipped。
+- 推送环境注意：本机推 GitHub 需要 `http.sslbackend=schannel`（OpenSSL 后端报 `unable to get local issuer certificate`），与 lan-peers 仓一致；这是**本地配置，不随仓库分发**。
+
+## 仓库与分发（旧记录）
 
 - **已是 git 仓库**（`main`），首个提交 `1cbc536`，38 个跟踪文件；`.gitignore` 忽略 `node_modules/ *.log .tmp/`。
 - `INSTALL.md`：MCP 客户端挂载说明（ZCode 表单/JSON 两种写法、Claude Desktop、环境变量、冒烟测试、安全提示、排错表）；已加入 `package.json` 的 `files`。
