@@ -1,6 +1,6 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M6 完成 · 已开源**（2026-11-30）· 零依赖 · `node --test` **76 条（75 pass / 1 skipped：Windows 无 POSIX 权限位）** · 远端 **https://github.com/ShzHanson/lan-peer-mcp**（public）· 未发布 npm。
+> 状态：**M6 + 双面化完成 · 已开源**（2026-11-30）· 零依赖 · `node --test` **81 条（80 pass / 1 skipped）** · 远端 **https://github.com/ShzHanson/lan-peer-mcp**（public）· 未发布 npm。
 > 计划与决策见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 怎么跑
@@ -42,6 +42,16 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 ## 已完成（M6.1）—— IPv6 端点修复
 
 - `lib/wg-client.mjs` 的 `buildEndpoint`：IPv6 字面量加方括号、`::1` 归一成 `127.0.0.1`。修的是「同机用 localhost 连过之后，leader 记下 `::1`，此后阶段广播/派工/资源取用静默 `delivered:false`」。回归用例已加（`test/transport.test.mjs`）。
+
+## 双面化：一份代码，两个入口（2026-11-30）
+
+- **为什么**：桌面 DSH 无法经 `dsh-mcp-client` 加载外部 MCP server（该 profile 由 Electron 独占管理，`dsh plugin --profile desktop` 直接拒绝）。用户拍板：不做 spawn 子进程的桥，让 lan-peer-mcp **自己就是 DSH 插件**。
+- **结构**：`lib/instance.mjs`（唯一核心：身份 / 消息库 / 工作组运行时 / peer HTTP / 心跳）→ 两个薄适配器：`mcp/server.mjs`（MCP stdio，ZCode 等用它）与 `lib/dsh-plugin.mjs`（cordis 插件，`ctx.tools.register` 20 个工具）。
+- **入口**：`package.json` 的 `main` 与 `exports['.']` 指向 **DSH 插件面**（DSH 按包名加载时不会误入 stdio 服务）；MCP 客户端走 `bin` 或显式路径 `mcp/server.mjs`。
+- **DSH 工具对象**（照 `lan-peers` 实测）：handler 键是 **`execute`**（`lan-peers/lib/tools.mjs:111,171,327,...`）；`parameters` 是 JSON Schema（`type: object` + `properties` + 可选 `required`）；**`output` 必填** `{schema, render}`，schema 只允许 DSH 的子集（MCP 的 `pattern/maxLength` 转换时剥掉，真正的校验仍在 MCP 分发里）。
+- **缺陷修复（子 agent 发现）**：`close()` 若落在 `listen()` 尚未 settle 的时刻，旧实现什么都不关 → socket 与 2s 心跳永久泄漏（测试进程跑完不退出）。已改为先 `await ready` 再拆，并有用例钉住。
+- **本机装法（已做，待重启验证）**：profile `package.json` 加 `lan-peer-mcp: link:D:/DS-Harness/lan-peer-mcp` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction（避开 pnpm install）；`cordis.patch.yml` 追加一条 `- id: mcp-lan-peer-mcp / name: lan-peer-mcp / config: {port:7789, host:0.0.0.0, stateDir:C:/Users/user/.lan-peer-mcp-dsh}`。三处均有 `.bak-mcpface-<ts>` 备份。
+- **验证口径（重启后）**：`7789` 应有监听、`~/.lan-peer-mcp-dsh` 应被创建、DSH 工具表里应出现 20 个 `wg_*`（进程内插件，**不会**多出 node 子进程）。
 
 ## 多实例与多组：实测结论（2026-11-30）
 
