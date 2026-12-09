@@ -142,6 +142,7 @@ B(需要)          leader                     A(持有)
 
 | **M7**（计划中，与 ZCode 侧一起做） | 本地 Web 管理面板 | 未开始 |
 | **M8**（2026-12-09） | member 侧唤醒器：任务到达 → 起子进程跑客户端 CLI → 取 `response` 自动 `wg_report` | 真链路：leader 派工后无人干预即自动复命；打断即杀子进程；唤醒出来的子进程不得再唤醒（防递归） |
+| **M9**（2026-12-09） | 唤醒通道升级为 `zcode app-server --stdio`（ZCode Protocol）：会话归 server 管，**同一条任务流续用同一会话**，逐事件等回合结束 | 已完成：两个通道可选且默认仍是 `cli`；协议客户端零依赖；打断发 `session/stop`；真联调两轮复命都落地、只建一次会话（103 条测试） |
 
 ### 6.1 M7 本地 Web 面板（用户 2026-11-30 定：等当前问题修完后与 ZCode 一起做，细节再谈）
 
@@ -173,6 +174,45 @@ B(需要)          leader                     A(持有)
 **执行口径**：串行（同一时刻只跑一个）；每个 `taskId` 一生只跑一次；任务被 `wg_interrupt` 打断就杀子进程；子进程 stdout 只管道读取并解析 JSON 里的 `response`（**绝不写本进程 stdout** —— 那是 MCP 帧通道）；provider 配置路径由 CLI 路径推导，不另外配。
 
 **已知边界（记录，不是 bug）**：会话由 CLI 创建，桌面客户端**重启后**才在会话列表里出现；唤醒期间那条任务在 leader 侧仍是 `assigned`，直到复命落地。
+
+### 6.3 M9 唤醒通道之二：ZCode app-server（2026-12-09 实测后定案）
+
+**为什么加**：`zcode -p` 是一次性的 —— 每条任务新开一个会话，上下文不连续，而且 `--resume` 实测拿不到模型（会话里记的模型属于 app 账号 provider，CLI 解析不到，CLI 又没有 `--model` 开关）。ZCode 自己的架构是「桌面端 = 薄客户端，会话归 agent-server」，那就直接当它的客户端。
+
+**协议实测（对着真进程探出来的，不是文档推测）**
+
+- **不是 JSON-RPC**：信封是 NDJSON 自定义消息，`jsonrpc` 键会被 zod 判掉。合法形状：请求 `{"id":<id>,"method":"...","params":{...}}`、通知 `{"method":"...","params":{...}}`（无 id）、响应 `{"id":<id>,"result":{...}}`、错误 `{"id":<id>,"error":{"code","message","data"?}}`。
+- **没有 `initialize`**（回 `-32601 Method not found`）；启动后服务端自己推 `startup/storageState` 通知（phase: checking → committing → ready）。
+- `session/list` 可直接调，params `{}`，回 `{result:{sessions:[{sessionId,title,status,mode,workspace:{workspaceKey,workspacePath},createdAt,updatedAt}]}}`。
+- `session/create` 的 params 要 **`workspace` 对象**（`{directory: ...}` 会回 `Unrecognized key: "directory"`）。
+- 其余（`session/send`、`session/subscribe`、`session/stop`、`session/messages`）按 §6.2 文档的方法名 + 真实 zod 报错逐步收敛。
+
+**通道设计**
+
+| 项 | 口径 |
+|---|---|
+| 开关 | `LAN_PEER_MCP_WAKE_CHANNEL=cli`（默认，M8 行为不变）或 `appserver` |
+| 进程 | 成员运行时**持有一个** `zcode app-server --stdio` 子进程，懒启动、随 `close()` 退出 |
+| 一轮任务 | `session/create`（首次，用 `WAKE_CWD` 作 workspace）→ `session/send` 指令 → 等回合结束事件 → 取最后一段助手文本当复命 |
+| 续聊 | 之后的任务复用同一 `sessionId`（这就是「能接着聊」） |
+| 打断 | `wg_interrupt` 到达 → `session/stop`；超时同 M8（默认 10 分钟） |
+| 护栏 | 串行、每 `taskId` 一次、`WAKE_DEPTH=1` 防递归、子进程身份隔离（同 §6.2） |
+| 降级 | `appserver` 起不来或协议报错时**不假装成功**：记日志、任务留给 agent 自己取（`cli` 通道若也配了则由调用方决定，不自动串门） |
+| 铁律 | 子进程 stdout 只被本模块解析，本进程 stdout 一个字节都不写 |
+
+**落地后的实际开关（M9 实现完成，2026-12-09）**
+
+| 变量 | 作用 |
+|---|---|
+| `LAN_PEER_MCP_WAKE_CHANNEL` | `cli`（默认）或 `appserver` |
+| `LAN_PEER_MCP_WAKE_MODEL` | `provider/model`，如 `deepseek/deepseek-flash`；会话不带模型时每轮必须自带 |
+| `LAN_PEER_MCP_WAKE_REASONING` | 该模型要求的思考档，如 `high`（缺了会 `turn.failed`） |
+| `LAN_PEER_MCP_WAKE_PROVIDER_CONFIG` | 个人 provider 配置路径；文件里该 provider 必须 `enabled:true`，否则 `Provider Registry 中不存在 Model` |
+| `LAN_PEER_MCP_WAKE_MODE` | 会话模式；`yolo` = 不产生权限询问（推荐给无人看管的唤醒），不设则客户端默认 `build` |
+
+**实测（`scripts/m9-appserver-e2e.mjs`，2026-12-09）**：两轮任务 `session/create` 只发生 1 次，第二轮在同一 sessionId 里答出第一轮埋的数字（9s + 2s）；服务端会在 `session/create` 期间发**反向请求**（`session/requestRuntimePreferences`）—— 不回就 15 秒超时 `-32022`，客户端必须会答。
+
+**权限口径（实测后定案）**：会话模式用 `LAN_PEER_MCP_WAKE_MODE` 控制（`plan|build|edit|yolo|guarded|auto`，实测 `session/setMode` 收 `{sessionId, mode}` 且 `session/read` 回读一致）。`yolo` 下**不产生权限询问**，与 cli 通道的 `--prompt` 默认 yolo 对齐 —— 这是给无人看管唤醒的推荐口径。不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `{decision:"deny"}`（唤醒客户端不替模型批权限），需要工具的任务会被模型看到「被拒」。**界面可见性没有变化**：会话仍写同一个库，桌面端仍只在启动时读，重启后才出现 —— M9 换来的是「同一会话多轮」，不是「界面实时出现」。
 
 ---
 

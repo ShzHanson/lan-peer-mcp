@@ -1,7 +1,7 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M0–M8 完成 · 已开源 · 本机双面接入已验通**（2026-12-09）· 零依赖 · `node --test` **91 条（90 pass / 1 skipped：Windows 无 POSIX 权限位）**
-> 版本 `0.0.3-alpha`（M8 唤醒器；上一版 `0.0.2-alpha` 已装于 `C:\tools\lan-peer-mcp`）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M9 完成 · 已开源 · 本机双面接入已验通**（2026-12-09）· 零依赖 · `node --test` **103 条（102 pass / 1 skipped：Windows 无 POSIX 权限位）**
+> 版本 `0.0.4-alpha`（M8 唤醒器 + M9 app-server 通道）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -101,6 +101,16 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **实测**：`node scripts/m8-wake-e2e.mjs` —— leader 派工「你好」，14 秒后 leader 侧 `reported`，复命正文由 ZCode 会话自己写，全程无人干预。
 - **已知边界**：会话由 CLI 创建，ZCode 桌面端**重启后**才出现在会话列表（桌面端只在启动时读 `~/.zcode/cli/db`；外部深链 `zcode://workspace/open` 在 Windows 上被忽略）。
 
+### M9 · 唤醒通道之二：ZCode app-server（2026-12-09）
+
+- **为什么**：`zcode -p` 是一次性的 —— 每条任务新开会话、上下文不连续，而 `--resume` 实测拿不到模型（会话里记的模型属于 app 账号 provider，CLI 解析不到，CLI 又没有 `--model` 开关）。ZCode 自己的架构是「桌面端=薄客户端，会话归 agent-server」，那就直接当它的客户端。
+- **模块**：`lib/zcode-app-server.mjs`（零依赖 NDJSON 客户端：按 id 配对请求/响应、通知回调、**服务端反向请求自动应答**、`request()`/`whenReady()`/`close()`，失败一律 `{ok:false,code}`）；`lib/wake-runner.mjs` 增加 `channel: cli|appserver`（默认 cli，M8 逐字不变），appserver 通道懒起一个进程、建一次会话、**后续任务复用同一 sessionId**；`stats()` 多出 `channel` 与 `hasSession`（布尔，无路径）。
+- **实测协议事实**（对着真进程探的）：信封不是 JSON-RPC（`jsonrpc` 键被 zod 判掉），请求 `{id,method,params}` / 通知 `{method,params}` / 响应 `{id,result}` / 错误 `{id,error}`；**没有 `initialize`**（`-32601`）；`session/list` 直接可用；`session/create` 要 `workspace` 对象且 sessionId 在 `result.session.sessionId`；服务端会反向发 `session/requestRuntimePreferences`，不回就 15s 超时 `-32022`；回合结束是通知 `session/event` 的 `turn.completed.payload.response`；`session/send` 要自带 `modelSelection`（缺则 `turn.failed`）。
+- **实测**：`node scripts/m9-appserver-e2e.mjs` —— 两轮任务 `session/create` **只发生 1 次**；第二轮在同一会话里答出第一轮埋的数字（9s + 2s）；leader 侧两次 `reported`；全程无人干预。
+- **护栏**：与 M8 同口径（串行、每 `taskId` 一次、打断/超时发 `session/stop`、`WAKE_DEPTH=1` 防递归、子进程身份隔离）；`close()` 连 app-server 子进程一起关（用例 ⑫ 钉住）。
+- **权限口径（实测定案）**：`LAN_PEER_MCP_WAKE_MODE=yolo` 时用 `session/setMode {sessionId, mode}` 把会话设成全放开，**不产生权限询问**（与 cli 通道的 `--prompt` 默认 yolo 一致；`session/read` 回读确认）。不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `deny`（唤醒客户端不替模型批权限），需要工具的任务会被模型看到「被拒」。
+- **界面可见性没变**：会话仍写同一个库、桌面端仍只在启动时读，**重启后才出现**。M9 换来的是「同一会话多轮」，不是「界面实时出现」。
+
 ## DoD 对照（PLAN §8）
 
 | 要求 | 状态 |
@@ -134,6 +144,8 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 6. **M7 面板未开工**（见 `PLAN.md` §6.1）。
 7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode 已验证（`zcode 0.18.0`）；Claude 等无 CLI 的客户端仍只能「排队 + 通知」。唤醒产生的新会话在桌面端**重启后**才可见。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
+9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
+10. **M9 的权限请求默认拒绝**（见上），需要工具的任务会降级；放开前要先探清 decision 取值。
 
 ## 与 lan-peers 的关系
 

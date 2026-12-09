@@ -1,4 +1,4 @@
-# lan-peer-mcp (M8)
+# lan-peer-mcp (M9)
 
 零依赖的 MCP stdio server，为 lan-peer 工作组（leader / member）提供本机工具面。计划与决策见 `PLAN.md`。
 
@@ -82,6 +82,26 @@ LAN_PEER_MCP_WAKE_CWD=%USERPROFILE%\.zcode\workspace\default
 - **已知边界**：会话由 CLI 创建，ZCode 桌面端**重启后**才在会话列表里出现；一次唤醒 = 一次模型调用。
 - 真联调脚本：`node scripts/m8-wake-e2e.mjs`（两个真实 server 进程 + 一次真实 CLI 调用）。
 
+## 第二条唤醒通道：ZCode app-server（M9）
+
+`LAN_PEER_MCP_WAKE_CHANNEL=appserver` 时，成员侧不再每条任务起一个一次性 CLI，而是**持有一个** `zcode app-server --stdio` 进程、建**一次**会话，之后每条任务都是同一会话里的一轮 —— 上下文连续，打断发 `session/stop`。
+
+```bash
+LAN_PEER_MCP_WAKE_CHANNEL=appserver
+LAN_PEER_MCP_WAKE_CLI=<ZCode>\resources\glm\zcode.cjs
+LAN_PEER_MCP_WAKE_CWD=%USERPROFILE%\.zcode\workspace\default
+LAN_PEER_MCP_WAKE_MODEL=deepseek/deepseek-flash
+LAN_PEER_MCP_WAKE_REASONING=high
+LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
+```
+
+- **默认是 `cli`**（M8 行为），appserver 只是可选项；不配够这组变量不会自动切换。
+- **provider 必须 enabled**：`provider_config.json` 里该 provider 得是 `enabled:true`，否则会话能建、指令一发就 `turn.failed`（`Provider Registry 中不存在 Model`）。
+- **协议不是 JSON-RPC**：信封 `{id,method,params}` / `{method,params}` / `{id,result}` / `{id,error}`；服务端还会反向请求（`session/requestRuntimePreferences`），客户端必须应答，否则 `session/create` 15 秒超时。
+- **权限**：`LAN_PEER_MCP_WAKE_MODE=yolo` 时用 `session/setMode` 把会话设成全放开，**不产生权限询问**（与 cli 通道的 `--prompt` 默认 yolo 一致，实测 `session/read` 回读 `mode: yolo`）；不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `deny`（无人看管的唤醒客户端不替模型批权限）。
+- **界面可见性不变**：会话写同一个库，ZCode 桌面端重启后才在列表里出现。
+- 真联调：`node scripts/m9-appserver-e2e.mjs`（真进程 + 真协议 + 两轮同会话）。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
@@ -92,6 +112,11 @@ LAN_PEER_MCP_WAKE_CWD=%USERPROFILE%\.zcode\workspace\default
 | `LAN_PEER_MCP_WAKE_NODE` | `process.execPath` | M8：跑 CLI 的 node |
 | `LAN_PEER_MCP_WAKE_TIMEOUT_MS` | `600000` | M8：单次唤醒超时 |
 | `LAN_PEER_MCP_WAKE_DEPTH` | 空 | M8 内部护栏：唤醒出来的子进程带 `1`，不得再唤醒 |
+| `LAN_PEER_MCP_WAKE_CHANNEL` | `cli` | M9：`cli`（每条任务一次性）或 `appserver`（同一会话多轮） |
+| `LAN_PEER_MCP_WAKE_MODEL` | 空 | M9：`provider/model`，会话不带模型时每轮必须自带 |
+| `LAN_PEER_MCP_WAKE_REASONING` | 空 | M9：该模型要求的思考档（如 `high`） |
+| `LAN_PEER_MCP_WAKE_PROVIDER_CONFIG` | 空 | M9：个人 provider 配置路径（其中该 provider 必须 `enabled:true`） |
+| `LAN_PEER_MCP_WAKE_MODE` | 空（用客户端默认 `build`） | M9：会话模式 `plan\|build\|edit\|yolo\|guarded\|auto`；`yolo` 与 cli 通道口径一致（不产生权限询问） |
 | `LAN_PEER_MCP_PORT` | `7788` | 监听端口 |
 | `LAN_PEER_MCP_STATE_DIR` | `~/.lan-peer-mcp` | 身份、配对、工作组、任务账本、资源与阶段快照的落盘目录（0700 目录 / 0600 文件） |
 
