@@ -17,6 +17,10 @@
 // M5.1 appends the replay channel: the same heartbeat that says "I am alive" also carries
 // sinceStage, and the reply carries the closed stage when the member is behind — so a member that
 // was offline during wg_stage_close still receives that stage and its summary, once.
+// M6 adds the two organisation endpoints a member serves: POST /v1/wg/disband (the leader ended the
+// group: archive wg.json, forget it, remember which group it was) and POST /v1/wg/handover (the
+// leader is handing this machine the authoritative state: tasks, resource catalog and resourceKey).
+// /v1/wg/leave also grew its permanent form: reason "left" keeps the row with status "left".
 
 import http from "node:http";
 
@@ -36,7 +40,7 @@ import { createTokenUseStore, issueResourceToken, verifyResourceToken } from "..
 import { TASK_REPORT_MAX_CHARS } from "../lib/task-store.mjs";
 import { buildEndpoint } from "../lib/wg-client.mjs";
 import { STAGE_SUMMARY_MAX_CHARS } from "../lib/stage-store.mjs";
-import { memberStatus, PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS } from "../lib/workgroup.mjs";
+import { WorkGroupError, memberStatus, PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS } from "../lib/workgroup.mjs";
 import { decryptJson, encryptJson, ENC_HEADER, ENC_VERSION } from "../lib/wire-crypto.mjs";
 import { SERVER_NAME, SERVER_VERSION } from "./protocol.mjs";
 
@@ -46,7 +50,9 @@ export const PORT_ENV = "LAN_PEER_MCP_PORT";
 export const DEFAULT_HOST = "0.0.0.0";
 export const HOST_ENV = "LAN_PEER_MCP_HOST";
 export const CAPABILITIES = Object.freeze(["pair", "workgroup", "heartbeat"]);
-export const MAX_BODY_BYTES = 64 * 1024;
+// M6: a handover body carries the whole task ledger and resource catalog, so the cap had to grow
+// past the old 64 KiB. It still bounds every route, /v1/pair included (which is why it stays small).
+export const MAX_BODY_BYTES = 256 * 1024;
 export const RESOURCE_PATH_PREFIX = "/v1/res/";
 export const PEER_NAME_MAX_CHARS = 64;
 
@@ -123,6 +129,8 @@ export function createPeerServer({
   resourceIndex = null,
   tokenUses = null,
   stageStore = null,
+  // M6: the member half of a disband (one record per group this machine lost).
+  disbandStore = null,
   now = Date.now,
   requireEncryption = true,
   log = () => {},
@@ -652,14 +660,107 @@ export function createPeerServer({
     );
   }
 
+  /**
+   * M6: two exits share this route. The shutdown beacon (server.mjs shutdown, no reason) is the old
+   * face — the member goes offline and may come back. The wg_leave tool sends reason:"left", which
+   * is a permanent exit: the row stays, the status becomes "left", and no heartbeat can revive it.
+   */
   function wgLeave(res, auth, body) {
     const state = workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
-    const member = workGroupStore.leave(auth.peerId);
+    const permanent = body?.reason === "left";
+    const member = workGroupStore.leave(auth.peerId, { permanent });
     if (!member) return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
-    return send(res, 200, { ok: true, status: memberStatus(member, now()) }, auth.secret);
+    return send(
+      res,
+      200,
+      { ok: true, status: memberStatus(member, now()), left: member.left === true, workGroupId: state.workGroupId },
+      auth.secret,
+    );
+  }
+
+  /** M6 (member half): the leader ended the group. Archive wg.json, forget it, keep the one line. */
+  function wgDisband(res, auth, body) {
+    const state = workGroupStore.raw();
+    if (!state || state.role !== "member") {
+      return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
+    }
+    if (state.leader?.peerId !== auth.peerId) {
+      return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
+    }
+    if (state.workGroupId !== body.workGroupId) {
+      return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+    }
+    if (!disbandStore) return send(res, 200, { ok: false, error: "no-disband-store" }, auth.secret);
+    const at = new Date(now()).toISOString();
+    // 和 wg_leave 同样的本地动作：先留副本，再忘掉这个组；然后记一行"哪个组没了"。
+    const archived = workGroupStore.archiveAndClear();
+    disbandStore.record({ workGroupId: state.workGroupId, at });
+    return send(
+      res,
+      200,
+      { ok: true, disbanded: true, workGroupId: state.workGroupId, archived: archived.archived === true, at },
+      auth.secret,
+    );
+  }
+
+  /**
+   * M6 (member half of wg_transfer_leader): this machine becomes the leader of the group. The
+   * resourceKey is checked first — without it the tokens the old leader already issued would no
+   * longer verify here, so a half handover is refused outright instead of half adopted.
+   */
+  function wgHandover(res, auth, body) {
+    const state = workGroupStore.raw();
+    if (!state || state.role !== "member") {
+      return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
+    }
+    if (state.leader?.peerId !== auth.peerId) {
+      return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
+    }
+    if (state.workGroupId !== body.workGroupId) {
+      return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+    }
+    if (typeof body.resourceKey !== "string" || body.resourceKey === "") {
+      return send(res, 400, { ok: false, error: "no-resource-key" }, auth.secret);
+    }
+    if (!isObject(body.members) || !Array.isArray(body.tasks) || !Array.isArray(body.resources)) {
+      return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
+    }
+    // 自己是新 leader：leader 从来不是自己的成员，所以自己那一行在接管前就摘掉。
+    const members = { ...body.members };
+    delete members[identity.instanceId];
+    let adopted;
+    try {
+      adopted = workGroupStore.adoptLeadership({
+        workGroupId: state.workGroupId,
+        projectName: body.projectName,
+        resourceKey: body.resourceKey,
+        currentStage: isObject(body.currentStage) ? body.currentStage : null,
+        members,
+      });
+    } catch (err) {
+      if (err instanceof WorkGroupError) return send(res, 400, { ok: false, error: err.code }, auth.secret);
+      throw err;
+    }
+    const tasks = taskStore ? taskStore.adopt(body.tasks) : { adopted: 0 };
+    const resources = resourceIndex ? resourceIndex.adopt(body.resources) : { adopted: 0 };
+    log(
+      `wg/handover accepted workGroupId=${adopted.workGroupId} members=${Object.keys(members).length} tasks=${tasks.adopted} resources=${resources.adopted}`,
+    );
+    return send(
+      res,
+      200,
+      {
+        ok: true,
+        accepted: true,
+        workGroupId: adopted.workGroupId,
+        tasks: tasks.adopted,
+        resources: resources.adopted,
+      },
+      auth.secret,
+    );
   }
 
   function wgState(res, auth, query) {
@@ -696,6 +797,8 @@ export function createPeerServer({
       "/v1/wg/resource",
       "/v1/wg/resource-request",
       "/v1/wg/stage",
+      "/v1/wg/disband",
+      "/v1/wg/handover",
     ];
     if (method === "POST" && !POST_ROUTES.includes(url.pathname)) {
       return send(res, 404, { ok: false, error: "not-found" });
@@ -737,6 +840,10 @@ export function createPeerServer({
         return wgResourceRequest(req, res, auth, opened.body);
       case "/v1/wg/stage":
         return wgStage(req, res, auth, opened.body);
+      case "/v1/wg/disband":
+        return wgDisband(res, auth, opened.body);
+      case "/v1/wg/handover":
+        return wgHandover(res, auth, opened.body);
       case "/v1/wg/state":
         return wgState(res, auth, Object.fromEntries(url.searchParams));
       default:

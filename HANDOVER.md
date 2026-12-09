@@ -1,6 +1,6 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M5.1 完成 · 已开源**（2026-11-30）· 零依赖 · `node --test` **68 条（67 pass / 1 skipped：Windows 无 POSIX 权限位）** · 远端 **https://github.com/ShzHanson/lan-peer-mcp**（public）· 未发布 npm。
+> 状态：**M6 完成 · 已开源**（2026-11-30）· 零依赖 · `node --test` **76 条（75 pass / 1 skipped：Windows 无 POSIX 权限位）** · 远端 **https://github.com/ShzHanson/lan-peer-mcp**（public）· 未发布 npm。
 > 计划与决策见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 怎么跑
@@ -30,6 +30,35 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 - **本机安装（已做）**：`npm pack` → `dist/lan-peer-mcp-0.0.1-alpha.tgz`（22 文件）→ 解包到 `C:\tools\lan-peer-mcp`；ZCode CLI 配置写进 `~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]`（`type: stdio`、`command: node`、`args: [C:\tools\lan-peer-mcp\mcp\server.mjs]`）。桌面端若设置里没显示，用 UI 加一次即可（值同上）。
 - **公开前的隐私检查（实测，不是声明）**：`git grep` 扫私有 IP / 主机名 / 个人标识 / 凭据形态 / 私钥块 → 0 命中；唯一命中的 `C:\tools\...` 与 `C:\Users\tester\...` 是文档占位与测试夹具。另把 HANDOVER 里那行内部提交身份删掉了。发布后**重新 clone 到临时目录再扫一遍**：干净，且 68 条测试在 clone 上照样 67 pass / 1 skipped。
 - 推送环境注意：本机推 GitHub 需要 `http.sslbackend=schannel`（OpenSSL 后端报 `unable to get local issuer certificate`），与 lan-peers 仓一致；这是**本地配置，不随仓库分发**。
+
+## 已完成（M6）—— 组织操作
+
+- **`wg_leave()`**（member）：本地归档 `wg.left-<ts>.json` 后清状态，并通知 leader（`reason:"left"`）；leader 侧该成员 `status:"left"` 且**永不再被判在线**（`left` 判定先于 pending/在线）。关进程时那条"尽力而为"的 beacon **不带** reason，仍记 `offline`（能回来）——两种退出语义分开是有意的。
+- **`wg_disband()`**（leader）：快照 `disbanded/<workGroupId>.json` + `disbanded.json` 记 `lastDisbanded`，广播 `POST /v1/wg/disband`；成员照 leave 的动作清理；离线成员 `delivered:false` 不阻断；`left` 的成员不再被通知。
+- **`wg_transfer_leader(peerId)`**（leader）：把权威状态（**含 `resourceKey`**、任务账本、资源编目）交给目标成员；成功后旧 leader **降级为 member**（`leader.peerId` 指向新 leader）；失败（不可达/拒绝/缺 resourceKey）**双方状态一字不改**。
+- 新增端点 `POST /v1/wg/disband`、`POST /v1/wg/handover`；`MAX_BODY_BYTES` 64 KiB → **256 KiB**（一次移交要在信封里装下整本账本；该上限对所有路由生效）。
+- 已知边界：移交后旧 leader 的本地 `tasks.json` 不主动清空，靠既有 sync 从新 leader 合并。
+
+## 已完成（M6.1）—— IPv6 端点修复
+
+- `lib/wg-client.mjs` 的 `buildEndpoint`：IPv6 字面量加方括号、`::1` 归一成 `127.0.0.1`。修的是「同机用 localhost 连过之后，leader 记下 `::1`，此后阶段广播/派工/资源取用静默 `delivered:false`」。回归用例已加（`test/transport.test.mjs`）。
+
+## 多实例与多组：实测结论（2026-11-30）
+
+- **「一个组」是按实例算，不是按机器**：组状态在 `<stateDir>/wg.json`。同机两个客户端只要 `LAN_PEER_MCP_STATE_DIR` 与 `LAN_PEER_MCP_PORT` 不同，就可以分属**两个不同的组**。真正的限制是「**一个实例只能在一个组**」（要改成多组需数据模型改造：`wg/<groupId>.json` + 全部工具带 `workGroupId`）。
+- **两个实例都配 7788」不会串线，但第二个不可用**：bind 失败 → `wg_status.transport.listening=false` + `reason=EADDRINUSE`，且 `wg_create/wg_join/wg_invite` 直接回 `transport-unavailable`（M3 加固的用例 ⑥ 钉住）。**没有**静默把对方的服务当成自己的。
+- **`LAN_PEER_MCP_PORT=0` 可用且会如实上报真实端口**：实测日志 `peer transport listening on 0.0.0.0:9355`，对端拿到的就是绑定后的端口（pair 时上报 `port`，leader 用它 `buildEndpoint`）。所以「不用手工挑端口」已经能做到。
+- **发现一个真缺陷（待修）**：`lib/wg-client.mjs` 的 `buildEndpoint({address:"::1", port})` 产出 `http://::1:7788`，`new URL()` 直接抛 `Invalid URL`。Windows 上 `localhost` 常解析到 `::1`，于是 leader 记下 `::1` 之后，阶段广播/派工/资源取用会静默 `delivered:false`。修法：IPv6 字面量加方括号，并把 `::1` 归一成 `127.0.0.1`。
+
+## 本机接入 DSH（2026-11-30）
+
+- DSH 自带 MCP 客户端：`@deepseek-ai/dsh-mcp-client@0.2.0-rc.2`（工具名形如 `mcp__<serverName>__<tool>`）；但**桌面 profile 默认没有启用它**。
+- 已做的两处改动（都在 `~/.dsh/profiles/desktop`，各有 `.bak-<ts>` 备份）：
+  1. `cordis.patch.yml` 追加一条 `- id: mcp-lan-peer-mcp / name: '@deepseek-ai/dsh-mcp-client'`，`serverName: lan_peer_mcp`、`transport: stdio`、`command: node`、`args: [<仓库>/mcp/server.mjs]`、`env: { LAN_PEER_MCP_PORT: 7789, LAN_PEER_MCP_STATE_DIR: C:\Users\user\.lan-peer-mcp-dsh }`；
+  2. `package.json` 的 `dsh.profile.bundles` 追加 `@deepseek-ai/dsh-mcp-client`。
+- **尚未验证**：新增插件行需要**重启桌面端**才生效（热重载只改已有插件的配置）。重启属于用户动作，且会中断当前会话，所以没做。验证方法：重启后 `Get-NetTCPConnection -LocalPort 7789` 应有监听、`C:\Users\user\.lan-peer-mcp-dsh` 应被创建、工具列表里出现 `mcp__lan_peer_mcp__wg_status`。
+- **回滚**：删掉 patch 末尾那条 `- id: mcp-lan-peer-mcp …` 与 bundles 里的 `@deepseek-ai/dsh-mcp-client`，或直接用同名 `.bak-<ts>` 覆盖。
+- ZCode 侧已在跑：`node C:\tools\lan-peer-mcp\mcp\server.mjs`（默认 7788，状态目录 `~/.lan-peer-mcp`）。两实例端口与状态目录都不同，**不会互相冒充**。
 
 ## 仓库与分发（旧记录）
 

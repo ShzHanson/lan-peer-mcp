@@ -374,6 +374,34 @@ export const TOOLS = Object.freeze([
       additionalProperties: false,
     },
   }),
+  Object.freeze({
+    name: "wg_leave",
+    description:
+      "Member side, no arguments. Leave this work group for good: the leader is told (POST /v1/wg/leave with reason \"left\", so this machine's row stays in the table with status \"left\" and no heartbeat can revive it), then the local wg.json is archived to <stateDir>/wg.left-<ts>.json and dropped — the identity (instanceId) and the pairing table are NOT touched, so this machine can join another group later. Order matters: the local exit always happens, a leader that cannot be reached only makes the reply say delivered:false (with delivery.code peer-unreachable / peer-refused / not-paired). Returns { ok, left:true, workGroupId, delivered, delivery, archived }. A leader cannot leave its own group — it runs wg_disband instead. No path is ever returned.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  }),
+  Object.freeze({
+    name: "wg_disband",
+    description:
+      "Leader side, no arguments. End the work group: first pack wg.json + tasks.json + resources-index.json into <stateDir>/disbanded/<workGroupId>.json (0600) so nothing is lost, then send POST /v1/wg/disband to every member whose status is not \"left\", then drop this machine's group state (wg.json, the task ledger and the resource catalog; identity and the pairing table stay). Each member that receives it archives its own wg.json, forgets the group and records lastDisbanded in <stateDir>/disbanded.json — which is what wg_status.workGroup.lastDisbanded shows afterwards, on both sides. A member that is offline or refuses is listed with delivered:false and NEVER blocks the disband. Returns { ok, disbanded:true, workGroupId, snapshot:{ workGroupId, projectName, disbandedAt, tasks, resources, members }, notified:[{ peerId, delivered, code }] }. No path is ever returned.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  }),
+  Object.freeze({
+    name: "wg_transfer_leader",
+    description:
+      "Leader side. Hand the authoritative state of this group to one member: it must be a member of this group right now and active (approved and beating). It receives POST /v1/wg/handover carrying the workGroupId, projectName, currentStage, the full member table (this leader added as an active member), the FULL task ledger, the FULL resource catalog and the resourceKey the resource tokens are signed with — without that key the tokens already issued would stop verifying, so a handover that lacks it is refused. Only when the peer answers accepted:true does this machine step down to role member with leader.peerId pointing at the new leader; a refusal or an unreachable peer leaves everything exactly as it was and the reply is { ok:false, code, message } with a frozen code (peer-unreachable / peer-refused / not-paired). Returns { ok, transferred:true, newLeader:{ peerId, name }, handedOver:{ tasks, resources } }. No path and no token is ever returned.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        peerId: {
+          type: "string",
+          description: "instanceId of the member that becomes the new leader (wg_status lists them).",
+        },
+      },
+      required: ["peerId"],
+      additionalProperties: false,
+    },
+  }),
 ]);
 
 export class InvalidParamsError extends Error {
@@ -492,6 +520,16 @@ export function buildStatusPayload(ctx) {
   if (workGroup && workGroup.role === "member" && typeof ctx.stages?.last === "function") {
     workGroup.lastStage = ctx.stages.last();
   }
+  // M6: "which group did this machine lose, and when" — read from <stateDir>/disbanded.json, which
+  // outlives the wg.json a disband deletes. On a machine that was disbanded the group view is gone,
+  // so the one field that still has something to say gets a minimal view instead of null.
+  const lastDisbanded = typeof ctx.disbandStore?.last === "function" ? ctx.disbandStore.last() : null;
+  const groupView =
+    workGroup === null || workGroup === undefined
+      ? lastDisbanded === null
+        ? null
+        : { workGroupId: lastDisbanded.workGroupId, projectName: null, role: null, members: [], lastDisbanded }
+      : { ...workGroup, lastDisbanded };
   const tasks =
     typeof ctx.tasks?.summary === "function"
       ? ctx.tasks.summary()
@@ -517,7 +555,7 @@ export function buildStatusPayload(ctx) {
     chat: { total: chat.total, lastAt: chat.lastAt },
     // 监听面可见：EADDRINUSE 这类原因进 reason，工具面据此判断 transport-unavailable。
     transport: transportView(ctx),
-    workGroup,
+    workGroup: groupView,
     tasks,
   };
 }
@@ -961,6 +999,12 @@ export function callTool(name, args, ctx) {
       return toolSummary(input, ctx);
     case "wg_stage_close":
       return toolStageClose(input, ctx);
+    case "wg_leave":
+      return toolLeave(input, ctx);
+    case "wg_disband":
+      return toolDisband(input, ctx);
+    case "wg_transfer_leader":
+      return toolTransferLeader(input, ctx);
     default:
       throw new UnknownToolError(name);
   }
@@ -1089,6 +1133,82 @@ async function toolStageClose(input, ctx) {
     delivered: out.delivery.filter((entry) => entry.delivered === true).length,
     // Every member, one row each: a delivered:false row is the honest report of a missed push.
     delivery: out.delivery,
+  });
+}
+
+// --- M6: organisation ops ---
+
+function requireOrgOps(ctx) {
+  requireWorkGroupRuntime(ctx);
+  if (!ctx.org || typeof ctx.org.leave !== "function") {
+    throw new RuntimeNotReadyError("organisation runtime is not initialized");
+  }
+  return ctx.org;
+}
+
+/** Member-only, no arguments. The local exit always happens; the push only decides delivered. */
+async function toolLeave(_input, ctx) {
+  const org = requireOrgOps(ctx);
+  let out;
+  try {
+    out = await org.leave();
+  } catch (err) {
+    throw callerFault(err);
+  }
+  ctx.log?.(`wg_leave workGroupId=${out.workGroupId} delivered=${out.delivered} archived=${out.archived}`);
+  return textResult({
+    ok: true,
+    left: true,
+    workGroupId: out.workGroupId,
+    delivered: out.delivered === true,
+    delivery: deliveryView(out.delivery),
+    archived: out.archived === true,
+  });
+}
+
+/** Leader-only, no arguments. The snapshot is packed before anything is cleared. */
+async function toolDisband(_input, ctx) {
+  const org = requireOrgOps(ctx);
+  let out;
+  try {
+    out = await org.disband();
+  } catch (err) {
+    throw callerFault(err);
+  }
+  const delivered = out.notified.filter((entry) => entry.delivered === true).length;
+  ctx.log?.(`wg_disband workGroupId=${out.workGroupId} notified=${delivered}/${out.notified.length}`);
+  return textResult({
+    ok: true,
+    disbanded: true,
+    workGroupId: out.workGroupId,
+    snapshot: out.snapshot,
+    delivered,
+    notified: out.notified,
+  });
+}
+
+/** Leader-only: the state changes hands only after the peer answers accepted:true. */
+async function toolTransferLeader(input, ctx) {
+  const org = requireOrgOps(ctx);
+  const peerId = input.peerId;
+  if (typeof peerId !== "string" || peerId === "") {
+    throw new InvalidParamsError("wg_transfer_leader requires a string 'peerId'");
+  }
+  let out;
+  try {
+    out = await org.transfer({ peerId });
+  } catch (err) {
+    throw callerFault(err);
+  }
+  if (out.ok !== true) return errorResult(out.code ?? "peer-refused", out.message ?? "handover failed");
+  ctx.log?.(`wg_transfer_leader newLeader=${peerId} tasks=${out.handedOver?.tasks ?? 0} resources=${out.handedOver?.resources ?? 0}`);
+  return textResult({
+    ok: true,
+    transferred: true,
+    newLeader: out.newLeader,
+    handedOver: out.handedOver,
+    role: out.role,
+    workGroup: out.workGroup,
   });
 }
 

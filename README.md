@@ -1,8 +1,9 @@
-# lan-peer-mcp (M5)
+# lan-peer-mcp (M6)
 
 零依赖的 MCP stdio server，为 lan-peer 工作组（leader / member）提供本机工具面。计划与决策见 `PLAN.md`。
 
 - `GET /v1/res/<resourceId>`（`Authorization: Bearer <token>`，**免 per-peer 签名**）、`POST /v1/wg/resource`（登记上报）、`POST /v1/wg/resource-request`（申请令牌）、`POST /v1/wg/stage`（leader 广播阶段收尾）
+- M6 的两条组织端点是**被通知方**才需要的：`POST /v1/wg/disband`（leader 解散：成员本地归档 + 清除 + 记一行 `lastDisbanded`）、`POST /v1/wg/handover`（leader 把权威状态移交过来：全量任务、全量资源编目、`resourceKey`）。
 
 ## 客户端拉起
 
@@ -27,23 +28,35 @@
 
 端口被别的进程占住时，本进程仍提供 stdio 工具面：`wg_status.transport` 会给出 `{ listening: false, port, reason }`（`EADDRINUSE` 之类写进 `reason`），而 `wg_create` / `wg_join` / `wg_invite` 直接回 `code: "transport-unavailable"`。
 
-## 工具面（M5，17 个）
+请求体上限 M6 从 64 KiB 放宽到 **256 KiB**：一次移交要在信封里装下整本任务账本与资源编目。它仍对所有路由生效（含 `/v1/pair`）。
+
+## 工具面（M6，20 个）
 
 | 工具 | 侧 | 作用 |
 |---|---|---|
-| `wg_status` | 共有 | 本机身份、监听面、工作组视图（member 侧还有 `lastStage`） |
+| `wg_status` | 共有 | 本机身份、监听面、工作组视图（member 侧还有 `lastStage`；解散后还有 `lastDisbanded`） |
 | `wg_chat` | 共有 | 本机聊天日志 |
 | `wg_create` / `wg_invite` / `wg_approve` | leader | 建组 + 一次性配对码 / 邀请 / 人工审批 |
 | `wg_spawn` / `wg_interrupt` / `wg_correct` | leader | 派工 / 打断 / 改指令（离线只排队，不判失败） |
 | `wg_summary` | leader | **给真人的进度清单**：确定性文本 + 结构化 `stats`，不调模型、不读时钟、不联网 |
 | `wg_stage_close` | leader | **阶段收尾**：写快照、把 reported/done 归入历史（`archived:true`）、广播给在线成员 |
 | `wg_catalog` | leader | 组内资源编目（元数据，无路径无令牌） |
+| `wg_leave` | member | **退出**：通知 leader（该成员状态变 `left`，不再进任何候选），本地 `wg.json` 归档后清除 |
+| `wg_disband` | leader | **解散**：先打包快照，再通知每个非 `left` 成员，最后清本地组状态 |
+| `wg_transfer_leader` | leader | **移交**：把权威状态（全量任务/资源 + `resourceKey`）交给一个 active 成员，自己降为 member |
 | `wg_register_resource` / `wg_resources` | 提供方 | 登记一个本地文件 / 列出本机登记的资源（只有元数据） |
 | `wg_request_resource` | 请求方 | 向 leader 申请并**直连持有方**取件，落地后校验 sha256 |
 | `wg_join` / `wg_tasks` / `wg_report` | member | 入组 / 拉队列 / 复命 |
 
-- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused`。
+- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused`。M6 **没有新增码**：移交被拒 / 不可达就是 `peer-refused` / `peer-unreachable`；角色错用（member 调 `wg_disband`、leader 调 `wg_leave`）沿用既有口径，走 `-32602`。
 - **路径永不过协议**：工具输出里既没有绝对路径也没有令牌；摘要只给计数与时间戳。
+
+## 组织操作与本地文件（M6）
+
+- **`wg_leave()`**（member，无参）：先向 leader 发 `POST /v1/wg/leave`（body 带 `reason:"left"`，leader 侧该成员 `status:"left"`、成员表保留），再把 `wg.json` 归档成 `<stateDir>/wg.left-<ts>.json` 并删除。**送不到不阻断本地退出**，只让返回值 `delivered:false`。`instanceId`（`state.json`）与 peers 表不属组状态，永远不动，所以退出后还能再入别的组。关进程时那条"尽力而为"的 leave 不带 `reason`，仍按老口径记 `offline`（能回来）——和 `wg_leave` 的永久退出是两件事。
+- **`wg_disband()`**（leader，无参）：先把 `wg.json` + `tasks.json` + `resources-index.json` 打包成 `<stateDir>/disbanded/<workGroupId>.json`（0600），再逐个通知当前 `status !== "left"` 的成员，最后删掉本机 `wg.json` / `tasks.json` / `resources-index.json`，并写 `<stateDir>/disbanded.json`（`{ lastDisbanded: { workGroupId, at } }`）。**任一推送失败不阻断**，返回值 `notified[]` 逐行记 `delivered` / `code`。
+- **`wg_transfer_leader(peerId)`**（leader）：对方必须是本组成员且 `active`。移交体带 `workGroupId / projectName / currentStage / members（含把自己标 active）/ tasks（全量）/ resources（全量）/ resourceKey`；**缺 `resourceKey` 会被对方直接拒绝**（旧令牌在新 leader 那里验不过，宁可拒绝也不接管半个组）。只有对端回 `accepted:true` 后本机才降为 member（`leader.peerId` 指向新 leader，`resourceKey` 留着）；拒绝或不可达则一行未改。
+- `wg_status.workGroup.lastDisbanded`：读 `<stateDir>/disbanded.json`。解散后本机已无 `wg.json`，此时 `workGroup` 退化成 `{ workGroupId, projectName:null, role:null, members:[], lastDisbanded }`，好让"哪个组没了"事后仍然可见。
 
 ## 阶段与快照
 
@@ -64,5 +77,6 @@
 
 - `<stateDir>/tasks.json`：leader 端是权威，member 端是本地镜像。幂等键 `(taskId, attemptSeq)`——同一对重复上报只认第一次。成员离线时派工记 `pending`（不判失败），上线第一次心跳或 `wg_tasks` 时补发为 `assigned`，并对未送达的复命重发。
 - `<stateDir>/resources-index.json`（leader 的编目）与 `<stateDir>/resources/`（提供方的实体）：leader 只转发**接口 + 5 分钟一次性令牌**，不搬字节。leader 自己登记的资源由成员直连 leader 的 endpoint 取件（M4 边界①，M5 修）。
+- M6 移交时这两本账随组整体易主（新 leader 直接接管全量记录），解散时先打进快照再删。
 
-测试：`node --test`。双进程真联调：`node scripts/m5-two-node.mjs`（M4 的见 `scripts/m4-two-node.mjs`）。
+测试：`node --test`。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。

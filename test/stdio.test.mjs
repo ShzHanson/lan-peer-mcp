@@ -136,6 +136,9 @@ test("stdio handshake: initialize / initialized / tools/list / tools/call wg_sta
         "wg_catalog",
         "wg_summary",
         "wg_stage_close",
+        "wg_leave",
+        "wg_disband",
+        "wg_transfer_leader",
       ],
     );
     for (const tool of listed.result.tools) {

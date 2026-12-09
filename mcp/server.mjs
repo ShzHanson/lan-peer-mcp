@@ -72,6 +72,8 @@ async function startTransport() {
       tokenUses: wgRuntime.tokenUses,
       // M5: the member half of a stage close lands here (POST /v1/wg/stage).
       stageStore: wgRuntime.stages,
+      // M6: disband/handover. The member half of POST /v1/wg/disband keeps the one-line record.
+      disbandStore: wgRuntime.disbandStore,
       port,
       host,
       log,

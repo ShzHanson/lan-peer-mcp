@@ -615,3 +615,14 @@ test("the copied crypto modules still round-trip (verbatim copy stays wired)", a
   assert.deepEqual(unwrapSecret(bobKey, wrapped), { secret: "abc" });
   assert.throws(() => unwrapSecret(deriveWrapKey(generateKeyPair().privateKey, alice.publicKeyB64url), wrapped));
 });
+
+test("M6.1 buildEndpoint: IPv6 字面量加方括号，回环折成 127.0.0.1（否则推送会静默失效）", async () => {
+  const { buildEndpoint } = await import("../lib/wg-client.mjs");
+  assert.equal(buildEndpoint({ address: "::1", port: 7788 }), "http://127.0.0.1:7788");
+  assert.equal(buildEndpoint({ address: "0:0:0:0:0:0:0:1", port: 7788 }), "http://127.0.0.1:7788");
+  assert.equal(buildEndpoint({ address: "fe80::1", port: 7788 }), "http://[fe80::1]:7788");
+  assert.equal(buildEndpoint({ address: "127.0.0.1", port: 7788 }), "http://127.0.0.1:7788");
+  for (const address of ["::1", "fe80::1"]) {
+    assert.doesNotThrow(() => new URL(buildEndpoint({ address, port: 7788 })));
+  }
+});

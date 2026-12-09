@@ -82,9 +82,9 @@ test("buildInitializeResult echoes the requested version, else defaults", () => 
   assert.equal(buildInitializeResult(42).protocolVersion, DEFAULT_PROTOCOL_VERSION);
 });
 
-// 工具表在 M5 扩到十七个（M4 的十五条 + wg_summary / wg_stage_close），断言仍是**精确相等**，
-// 只是列表随里程碑增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
-test("TOOLS is the exact M5 tool table: seventeen named tools with object inputSchema", () => {
+// 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），断言仍是
+// **精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
+test("TOOLS is the exact M6 tool table: twenty named tools with object inputSchema", () => {
   assert.ok(Array.isArray(TOOLS));
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
@@ -106,6 +106,9 @@ test("TOOLS is the exact M5 tool table: seventeen named tools with object inputS
       "wg_catalog",
       "wg_summary",
       "wg_stage_close",
+      "wg_leave",
+      "wg_disband",
+      "wg_transfer_leader",
     ],
   );
   assert.equal(new Set(TOOLS.map((tool) => tool.name)).size, TOOLS.length);
@@ -192,6 +195,9 @@ test("handleMessage: initialize / ping / tools/list", () => {
     "wg_catalog",
     "wg_summary",
     "wg_stage_close",
+    "wg_leave",
+    "wg_disband",
+    "wg_transfer_leader",
   ]);
 });
 
