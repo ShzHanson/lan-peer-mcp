@@ -27,7 +27,6 @@ node mcp/server.mjs      # 直接起 MCP stdio 进程（手动灌 JSON-RPC 帧�
 ## 仓库与分发
 
 - **已是 git 仓库**（`main`），首个提交 `1cbc536`，38 个跟踪文件；`.gitignore` 忽略 `node_modules/ *.log .tmp/`。
-- 提交身份沿用 lan-peers 的本地配置（`ShzHanson <ShzHanson@users.noreply.github.com>`）。
 - `INSTALL.md`：MCP 客户端挂载说明（ZCode 表单/JSON 两种写法、Claude Desktop、环境变量、冒烟测试、安全提示、排错表）；已加入 `package.json` 的 `files`。
 - `npm pack --dry-run` → **22 个文件**（含 `INSTALL.md` 与全部 `lib/`、`mcp/`）；按文档写的冒烟测试实测通过（3 帧、每帧可解析）。
 
