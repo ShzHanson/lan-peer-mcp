@@ -24,7 +24,7 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.0.2-alpha";
+export const SERVER_VERSION = "0.0.3-alpha";
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({
@@ -557,6 +557,11 @@ export function buildStatusPayload(ctx) {
     transport: transportView(ctx),
     workGroup: groupView,
     tasks,
+    // M8: 成员侧唤醒器的只读视图。只有布尔与计数 —— 路径与正文永不出现。
+    wake:
+      typeof ctx.waking?.stats === "function"
+        ? ctx.waking.stats()
+        : { enabled: false, running: 0, attempted: 0, lastAt: null, lastCode: null },
   };
 }
 

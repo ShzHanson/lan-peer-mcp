@@ -31,9 +31,10 @@
   - 这也顺带消掉了「中继端的存储与配额」问题（见 §7.3）。
   - **信任怎么解决（A3）**：成员之间不互相配对。leader 是唯一信任根 —— 申请通过后，leader 签发一枚**短时资源令牌**（`{resourceId, requesterPeerId, exp, sig=HMAC(leaderKey)}`），取件时由提供方验签放行。因此：不需要 N² 组配对，也不需要成员之间互相信任。
   - **前提**：成员之间网络可达（同一局域网）。若不可达，回退旧口径（经 leader 中继）作为兜底路径，但不作为默认。
-- **A2｜「leader 拉起 member 会话」的现实边界**：MCP server **不能**替客户端创建会话。因此分两种情形：
+- **A2（2026-12-09 修订）｜「leader 拉起 member 会话」的现实边界**：MCP server **不能**替客户端创建会话，但**可以替客户端起一个子进程**。因此分三种情形：
   - member 的 agent 是 **DSH**（我们可控）：MCP 进程可调本机 `sessionController.create` 真建会话；
-  - 其它 agent（ZCode/Claude 等）：只能「**排队 + 通知**」——leader 的任务进队列，member 的 agent 下次调用工具时取走并开始工作，界面上表现为「已派发」而非「已新开会话」。
+  - member 的客户端**自带无头 CLI**（ZCode 0.18+：`zcode -p <prompt> --surface desktop --json`）：member 侧唤醒器（M8）起子进程跑一条 prompt，把它打印的 `response` 当复命正文；会话由 CLI 创建，**重启客户端后可见**（桌面端只在启动时读 `~/.zcode/cli/db`）；
+  - 其它 agent（Claude 等，既不可控也无 CLI）：只能「**排队 + 通知**」——leader 的任务进队列，member 的 agent 下次调用工具时取走并开始工作。
   - **这条要写进工具描述**，不许让 leader 端以为对方一定新开了会话。
 
 ---
@@ -140,6 +141,7 @@ B(需要)          leader                     A(持有)
 | **M5** | 真人接口：`wg_summary`（确定性清单）+ 阶段收尾；真机联调 | 一段真实开发跑完，leader 能给出可读进度与阶段总结 |
 
 | **M7**（计划中，与 ZCode 侧一起做） | 本地 Web 管理面板 | 未开始 |
+| **M8**（2026-12-09） | member 侧唤醒器：任务到达 → 起子进程跑客户端 CLI → 取 `response` 自动 `wg_report` | 真链路：leader 派工后无人干预即自动复命；打断即杀子进程；唤醒出来的子进程不得再唤醒（防递归） |
 
 ### 6.1 M7 本地 Web 面板（用户 2026-11-30 定：等当前问题修完后与 ZCode 一起做，细节再谈）
 
@@ -153,6 +155,24 @@ B(需要)          leader                     A(持有)
 5. **按角色裁剪**（待定）：leader 看全员 + 派工入口，member 只看自己的队列。
 
 **功能分层（先只读，再操作）**：V1 只读看板（成员在线、任务按状态分列、资源清单、阶段历史、最近活动，轮询刷新）；V2 写操作（批准成员、派工、打断/修正、登记资源、解散组），写操作只在 leader 实例上启用。
+
+### 6.2 M8 成员侧唤醒器（2026-12-09 实现）
+
+**它补的是哪条缝**：MCP 只能服务拉起它的那个客户端，member 的 agent 不被唤起就不会 `wg_tasks`（A2 第 3 种情形）。ZCode 自带无头 CLI，于是「任务到了没人干活」可以变成「任务到了自己起一个会话去干」。
+
+**开关（全部环境变量，默认关闭 = 行为与 M8 之前逐字相同）**
+
+| 变量 | 作用 |
+|---|---|
+| `LAN_PEER_MCP_WAKE_CLI` | 客户端 CLI 入口（如 `<ZCode>\resources\glm\zcode.cjs`）；与 `WAKE_CWD` 同时给齐才启用 |
+| `LAN_PEER_MCP_WAKE_CWD` | 唤起的会话工作目录（在 ZCode 里就是那个项目） |
+| `LAN_PEER_MCP_WAKE_NODE` | 跑 CLI 的 node（默认 `process.execPath`） |
+| `LAN_PEER_MCP_WAKE_TIMEOUT_MS` | 单次唤醒超时，默认 10 分钟 |
+| `LAN_PEER_MCP_WAKE_DEPTH` | 内部递归护栏：唤醒出来的子进程带 `1`，**不得再唤醒** |
+
+**执行口径**：串行（同一时刻只跑一个）；每个 `taskId` 一生只跑一次；任务被 `wg_interrupt` 打断就杀子进程；子进程 stdout 只管道读取并解析 JSON 里的 `response`（**绝不写本进程 stdout** —— 那是 MCP 帧通道）；provider 配置路径由 CLI 路径推导，不另外配。
+
+**已知边界（记录，不是 bug）**：会话由 CLI 创建，桌面客户端**重启后**才在会话列表里出现；唤醒期间那条任务在 leader 侧仍是 `assigned`，直到复命落地。
 
 ---
 

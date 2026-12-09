@@ -1,6 +1,6 @@
 {
   "name": "lan-peer-mcp",
-  "version": "0.0.2-alpha",
+  "version": "0.0.3-alpha",
   "type": "module",
   "description": "Zero-dependency MCP stdio server for lan-peer work groups (M0 scaffold), plus a DSH native plugin face over the same core",
   "main": "lib/dsh-plugin.mjs",

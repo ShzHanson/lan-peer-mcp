@@ -18,6 +18,7 @@ import {
 import { DEFAULT_HOST, DEFAULT_PORT, HOST_ENV, PORT_ENV } from "./peer-server.mjs";
 import { createInstance } from "../lib/instance.mjs";
 import { resolveStateDir } from "../lib/identity.mjs";
+import { readWakeConfig } from "../lib/wake-runner.mjs";
 
 const framer = new LineFramer();
 let stdoutBroken = false;
@@ -42,6 +43,8 @@ const instance = createInstance({
   port: envPort(),
   host: envHost(),
   stateDir: resolveStateDir(),
+  // M8: LAN_PEER_MCP_WAKE_CLI + LAN_PEER_MCP_WAKE_CWD 同时给齐才启用，默认关闭。
+  wake: readWakeConfig(process.env),
   log,
 });
 

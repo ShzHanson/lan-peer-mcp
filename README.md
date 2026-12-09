@@ -1,4 +1,4 @@
-# lan-peer-mcp (M6)
+# lan-peer-mcp (M8)
 
 零依赖的 MCP stdio server，为 lan-peer 工作组（leader / member）提供本机工具面。计划与决策见 `PLAN.md`。
 
@@ -65,11 +65,33 @@
 - 在线成员会收到 `POST /v1/wg/stage`，落自己那份 `<stateDir>/stages.jsonl`，并在 `wg_status.workGroup.lastStage` 看到最近一次阶段；送不到的成员在返回值里记 `delivered:false`，**不阻断收尾**。
 - `nextStage` 会写进 `wg.json` 的 `currentStage`，并出现在 `wg_summary` 的 `stage:` 行。
 
+## 成员侧唤醒（M8）
+
+成员客户端自带无头 CLI 时，member 侧不需要人先说话：任务投递到位但还没复命，`lib/wake-runner.mjs` 会起一个子进程跑那条 prompt，把 CLI 打印的 `response` 当复命正文发回 leader。
+
+```bash
+# 以 ZCode 0.18+ 为例（成员侧进程的环境里配）
+LAN_PEER_MCP_WAKE_CLI=<ZCode>\resources\glm\zcode.cjs
+LAN_PEER_MCP_WAKE_CWD=%USERPROFILE%\.zcode\workspace\default
+```
+
+- **默认关闭**：上面两个变量不同时给齐就完全不起作用（行为与 M8 之前逐字相同）。
+- **串行 + 一次性**：同一时刻只跑一个会话；每个 `taskId` 一生只跑一次；`wg_interrupt` 到达即杀子进程。
+- **防递归**：唤醒出来的子进程带 `LAN_PEER_MCP_WAKE_DEPTH=1`，不得再唤醒。
+- **防双开**：子进程另给一套身份目录（`<stateDir>/wake-child`）与临时端口，里面的 lan-peer-mcp 不会以成员身份抢同一个任务。
+- **已知边界**：会话由 CLI 创建，ZCode 桌面端**重启后**才在会话列表里出现；一次唤醒 = 一次模型调用。
+- 真联调脚本：`node scripts/m8-wake-e2e.mjs`（两个真实 server 进程 + 一次真实 CLI 调用）。
+
 ## 环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `LAN_PEER_MCP_HOST` | `0.0.0.0` | 监听地址（局域网可见；改成 `127.0.0.1` 就只服务本机） |
+| `LAN_PEER_MCP_WAKE_CLI` | 空（关闭） | M8：成员侧唤醒用的客户端 CLI 入口；与 `_WAKE_CWD` 同时给齐才启用 |
+| `LAN_PEER_MCP_WAKE_CWD` | 空（关闭） | M8：唤起的会话工作目录 |
+| `LAN_PEER_MCP_WAKE_NODE` | `process.execPath` | M8：跑 CLI 的 node |
+| `LAN_PEER_MCP_WAKE_TIMEOUT_MS` | `600000` | M8：单次唤醒超时 |
+| `LAN_PEER_MCP_WAKE_DEPTH` | 空 | M8 内部护栏：唤醒出来的子进程带 `1`，不得再唤醒 |
 | `LAN_PEER_MCP_PORT` | `7788` | 监听端口 |
 | `LAN_PEER_MCP_STATE_DIR` | `~/.lan-peer-mcp` | 身份、配对、工作组、任务账本、资源与阶段快照的落盘目录（0700 目录 / 0600 文件） |
 
