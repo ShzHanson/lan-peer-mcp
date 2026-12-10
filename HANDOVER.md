@@ -139,7 +139,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
   - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
 - **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
-- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。当前里程碑：**M11 接入 Claude**（PLAN §6.6）——Claude Desktop 已注册 MCP（独立 stateDir ~/.lan-peer-mcp-claude）；`wg_invite_code` 已落地（工具 21 个，解决「既有组无法接纳全新成员」）；**待用户完全重启 Claude Desktop** 后走入组流程（我发码 → Claude 侧 wg_join → 我批准）。CLI（Claude Code）探针待 CLI 可用。M7 编号仍保留给 Web 面板。
+- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。当前里程碑：**M11 接入 Claude（软件侧已通，2026-12-10）**。新组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：**leader = 0c5cb7a4（ZCode，我）**，**member = 6c634a2e（Claude Desktop，Cowork/Code 会话，0.0.9，随机端口 7038）**；冒烟闭环（wg_spawn → Claude wg_tasks 领取 → wg_report「收到」→ reported）。旧组 3debd229（10 条历史任务）已解散快照。**三个实测教训**：① `claude_desktop_config.json` 只对聊天版 Desktop 生效，**Cowork/Code 会话的 MCP 挂载点是 `~/.claude.json` 的 mcpServers**（会透传 env）；② 第二个实例必须 `LAN_PEER_MCP_PORT=0`（默认 7788 会与 ZCode 撞）；③ 配对码只在运行进程内存里（不落盘）—— leader 重启后旧码消失、0.0.8 leader 没法给既有组补发码，这正是 `wg_invite_code` 存在的理由（leader 升 0.0.9 后即可随时补码）。Claude 软件成员 = 排队+通知（无 CLI 不自动唤醒）；CLI（Claude Code）P0 探针待 CLI 可用。M7 编号仍保留给 Web 面板。
 
 ### M10 收尾 · 白名单三道闸补全（2026-12-10，子代理实现）
 
