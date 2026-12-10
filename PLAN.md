@@ -302,7 +302,7 @@ B(需要)          leader                     A(持有)
 
 **CLI 通道定稿（2026-12-10 探针实测后，版本 claude 2.1.329）**
 
-实测事实：无头 `claude -p X --output-format json` exit 0 + `type:result/subtype:success` + `result` 正文 + `session_id`；stderr 恒有一行 `unrecognized_model` 告警（网关模型名不在内置表，**不是失败信号**）；`--resume <id>` 续聊可靠（session_id 不变）；`~/.claude/settings.json` 存网关凭据（ANTHROPIC_*，指向 deepseek 网关，三档模型全映射 deepseek-flash[1m] → 本机 `--model` 是伪开关）；exe 为 366MB 原生 PE（`D:/Software/ClaudeCode/claude.exe`，WinGet Links 指向它）；**无头会话与 Desktop 会话共用同一 transcript 存储**（`~/.claude/projects/<cwd-slug>/<session_id>.jsonl`），列表可见性为强推断、待用户肉眼确认（探针保留 2 条验证材料于 `~/.claude/projects/C--Users-user-AppData-Local-Temp-m11-probe/`）。
+实测事实：无头 `claude -p X --output-format json` exit 0 + `type:result/subtype:success` + `result` 正文 + `session_id`；stderr 恒有一行 `unrecognized_model` 告警（网关模型名不在内置表，**不是失败信号**）；`--resume <id>` 续聊可靠（session_id 不变）；`~/.claude/settings.json` 存网关凭据（ANTHROPIC_*，指向 deepseek 网关，三档模型全映射 deepseek-flash[1m] → 本机 `--model` 是伪开关）；exe 为 366MB 原生 PE（`D:/Software/ClaudeCode/claude.exe`，WinGet Links 指向它）；**无头会话与 Desktop 会话共用同一 transcript 存储**（`~/.claude/projects/<cwd-slug>/<session_id>.jsonl`），列表可见性已实测：`-p` 无头会话不进 Desktop 会话列表，能进列表的是导入后的 `--bg` 会话（见下「Desktop 列表可见性」）。
 
 通道设计（channel `claude`）：
 
@@ -313,7 +313,16 @@ B(需要)          leader                     A(持有)
 - attempted 语义与 cli 通道一致：spawn 成功即记（token 可能已烧）。
 - 已知边界：每次无头调用固定吃 ~14k input tokens（`--bare`/`--system-prompt` 裁剪未实测）；permission-mode 不做映射（`--permission-prompts none` 兜底，触发询问的操作一律自动拒）；transcript 有自动清理策略（疑似 30 天），会话列表会自然老化。
 
-**CLI 通道验收口径**：fake-child 单测钉住 args/解析/resume/异常丢弃；真机端到端 = leader 派任务给 Claude Desktop 成员 → 自动唤起 headless claude → 复命落地 → **唤醒会话出现在 Desktop 会话列表（用户肉眼确认）**。
+**CLI 通道验收口径**：fake-child 单测钉住 args/解析/resume/异常丢弃（test/claude.test.mjs，11 条）；真机端到端已于 2026-12-10 通过（0.0.12）：leader 离线派工 → 成员心跳拉取 → 自动唤起 headless claude → 复命「收到」。
+
+**Desktop 列表可见性（2026-12-10 实测，用户肉眼确认）**
+
+- `claude -p` 无头会话**不进** Desktop 会话列表：三次唤醒会话都看不到，其中两次的 cwd 与 Desktop 工作区（`D:/DS-Harness`）相同。早期「按 cwd 项目分组即可见」的推断是错的。导入弹窗当时只数出 1 个可导入会话，就是那个 `--bg` 会话；同组的 `-p` 会话没有被数进去（所以 `-p` 大概率不可导入，这是由数量推断的，没有单独验证）。
+- `claude --bg <任务>` 起的后台会话会登记到 `claude agents`（`kind: background`）。任务完成后是 `state: done`，但会话保持存活，要用 `claude stop <id>` 才退出。
+- 会话退出后，Desktop 提供「Import N Claude Code session?」（保留历史与权限模式，不含权限授予与归档状态）。会话仍在运行时导入被拒：`1 session is still running outside this app`。弹窗是自动出现还是要点某个入口，尚未确认。
+- 导入后该会话改由 Desktop 托管（登记变成 `kind: interactive`）。此时 `claude -p <消息> --resume <sessionId>` 仍写进同一条会话（`session_id` 不变、记得上文），Desktop 里能看到后续轮次。
+- `--bg --resume <id>`：帮助文档说会话已在运行时会「启动一份副本并说明」，未实测。
+- **对唤醒通道的含义（未实现）**：首条任务用 `--bg` 起，完成后 `claude stop`，结果从 transcript（`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`）的末条助手正文取；后续任务用 `-p --resume` 接在同一条会话上。0.0.12 的 claude 通道是纯 `-p`，它的会话不进列表。
 
 ---
 
