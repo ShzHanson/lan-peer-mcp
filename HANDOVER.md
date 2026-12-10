@@ -1,7 +1,11 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M0–M10 完成 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **106 条（105 pass / 1 skipped：Windows 无 POSIX 权限位）**
-> 版本 `0.0.6-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> **全局要求 1：及时更新本文件。** 任何实质性改动（修缺陷、加功能、改约定、发现新坑）完成后必须立即更新本文件的对应章节，让任何 agent 随时都能凭这一份文件接手——不要攒到收尾再写。
+
+> **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
+
+> 状态：**M0–M10 完成 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **110 条（109 pass / 1 skipped：Windows 无 POSIX 权限位）**
+> 版本 `0.0.7-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置 + M10.1 唤醒失败口径修正）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -121,17 +125,28 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **默认模型（用户 2026-12-10 定）**：`bigmodel-api/GLM-5.3-Flash`（额度多），GLM-5.4 退为备选。已写进 `<stateDir>/wake.json` 的 `models[0]` 与旧字段 `model`。
 - **直连探针结论**：`session/send` 带 `{bigmodel-api, GLM-5.3-Flash, reasoningLevel:"high"}` 被服务端接受（`accepted:true`），所以 flash 本身可用；它当时没跑起来是成员侧唤醒器卡住，不是模型问题。
 - **已知未做（按影响排序）**：
-  1. **in-flight 泄漏**：一条 run 结束后若清理不彻底，后续任务永远排不上（实测：11:38 成功后连续两条任务停在 `assigned`、`model_usage` 无记录）。这是当前最影响可用性的缺陷。
-  2. **一条任务建两个会话**的窗口（11:35:30 / 11:36:32）：串行护栏在"会话刚被丢弃"的瞬间没兜住。
-  3. **失败不重试**：每个 `taskId` 只尝试一次，传输层/配置类失败会把任务永久作废。
+  1. ~~in-flight 泄漏~~ → **M10.1 已修，且诊断修正**：真机复盘（`tasks.json` 时序）证明 in-flight 闸门并不泄漏（11:38 的任务在两次卡死之间正常唤醒）；真正机制是「失败沉默 + 一次失败永久作废 + 异常收尾留半个会话」，见 M10.1。
+  2. ~~一条任务建两个会话的窗口~~ → **M10.1 已修**（根因是异常收尾后旧会话还活着；现在打断/超时同步让位 + stop + 关进程，下一条任务必落全新会话）。
+  3. ~~失败不重试~~ → **M10.1 已修**（起跑前失败重试至 `WAKE_ATTEMPT_LIMIT=3` 后放弃并复命；回合开跑后的失败仍一次终局）。
   4. 成员心跳广播白名单 + leader 侧预检（现在是"送达后由成员拒绝并复命"）。
+
+### M10.1 · 唤醒失败口径修正（2026-12-10）
+
+- **起因**：默认模型（GLM-5.3-Flash）的唤醒任务两次卡死在 `assigned`、`model_usage` 无记录（11:35 与 11:40），各挂 2–3 分钟直到 leader 打断；显式指定 GLM-5.4 的任务都秒级成功。最初按「in-flight 泄漏」记录，**复盘推翻**：`<stateDir>/tasks.json` 的时序证明闸门能放开，真正机制见 `PLAN.md` §6.5（失败沉默 / 起跑前一次失败永久作废 / 异常收尾留半个会话）。
+- **改动**（全部在 `lib/wake-runner.mjs` 与 `lib/wg-runtime.mjs` 的 settle/inflight ↔ wakeTick 一带）：
+  - `attempted` 改为**回合真正开跑**才记（cli：子进程 close/超时；appserver：发 `session/send` 前一刻）；
+  - 新增 `failures` 计数 + `WAKE_ATTEMPT_LIMIT=3`：spawn/建会话/订阅失败可重试，到顶放弃并由 `wakeTick` 复命 `wake-failed：<code>：<原因>。任务未完成。`（原因 ≤200 字、绝对路径脱敏成 `«path»`；被打断/已复命的不说）；
+  - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
+  - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
+- **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
+- **遗留下一步**：M10 缺陷清单只剩「心跳广播白名单 + leader 预检」；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。
 
 ### 接手续做（2026-12-10 交接点）
 
-- **现状**：`0.0.6-alpha` 已装到 `C:\tools\lan-peer-mcp`（旧版按 `lan-peer-mcp.bak-<ts>` 保留）；DSH 侧与 ZCode 侧都已重启加载 0.0.6；组 `3debd229` 里成员 `0c5cb7a4` 在线。
+- **现状**：`0.0.7-alpha` 源码已改完、测试全绿；**安装副本仍是 0.0.6-alpha**（`C:\tools\lan-peer-mcp`），需要 `npm pack` + 重装 + 重启 ZCode/DSH 才吃到 M10.1（换版本必须重启：运行中的进程持有旧代码）。组 `3debd229` 成员 `0c5cb7a4` 在线。
 - **唤醒配置唯一入口**：`C:\Users\user\.lan-peer-mcp\wake.json`（热加载，改完 ≤5 秒生效，不必重启 ZCode）。字段：`channel` / `cli` / `cwd` / `node` / `mode` / `providerConfig` / `timeoutMs` / `models[]`（第一条为默认）/ 兼容旧字段 `model`+`reasoning`。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 106 条 / 105 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
-- **下一件该做的事**：修上面第 1 条（in-flight 泄漏）。它的复现是"一次成功唤醒之后，下一条任务不再触发唤醒"，定位在 `lib/wake-runner.mjs` 的 `settle()/inflight` 与 `lib/wg-runtime.mjs` 的 `wakeTick()` 之间。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 110 条 / 109 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **下一件该做的事**：M10 缺陷 1–3 已随 M10.1 修完（见上）；剩下的是缺陷 4（成员心跳广播白名单 + leader 预检，`PLAN.md` §6.4 已记录三道闸设计），以及 M7 本地面板（`PLAN.md` §6.1）。若要再动唤醒器，先跑 `scripts/m8-wake-e2e.mjs` / `scripts/m9-appserver-e2e.mjs` 真联调确认现场。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -140,7 +155,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **81 条（80 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **110 条（109 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
@@ -169,7 +184,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
 10. **M9 的权限请求默认拒绝**（见上，配 `mode:"yolo"` 时不产生权限询问），需要工具的任务会降级。
-11. **M10 唤醒器三个待修缺陷**（详见「M10」一节的"已知未做"）：in-flight 泄漏导致后续任务排不上、一条任务可能建两个会话、失败不重试。
+11. ~~M10 唤醒器三个待修缺陷~~ → **M10.1 已修**（失败沉默/不重试/半个会话，见「M10.1」一节）；剩「心跳广播白名单 + leader 预检」未做。
 12. **DSH 桌面 renderer 会 OOM**：2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`（dsh-desktop 0.2.2-rc.5 / Electron 44.7.0）。长会话 + 大块工具输出是诱因，控制单轮输出、长会话定期重开。
 
 ## 与 lan-peers 的关系

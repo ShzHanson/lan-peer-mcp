@@ -18,7 +18,12 @@ import { randomUUID } from "node:crypto";
 import { createChatStore } from "../lib/chat-store.mjs";
 import { loadIdentity } from "../lib/identity.mjs";
 import { createWgRuntime } from "../lib/wg-runtime.mjs";
-import { createWakeRunner, readWakeConfig, parseWakeModel } from "../lib/wake-runner.mjs";
+import {
+  createWakeRunner,
+  readWakeConfig,
+  parseWakeModel,
+  WAKE_ATTEMPT_LIMIT,
+} from "../lib/wake-runner.mjs";
 import {
   APPSERVER_ARGS,
   PROTOCOL,
@@ -153,6 +158,7 @@ process.stdin.on("data", (chunk) => {
     const frame = JSON.parse(line);
     note(frame.method === undefined ? "response" : frame.method);
     if (frame.method === "session/create") {
+      if (behavior === "nocreate") { write({ id: frame.id, error: { code: -32000, message: "no sessions for you" } }); continue; }
       sessionId = "sess_stub_0001";
       write({ id: frame.id, result: { session: { sessionId } } });
       continue;
@@ -163,6 +169,10 @@ process.stdin.on("data", (chunk) => {
       note("send:#" + turns + ":" + String(frame.params?.content ?? "").slice(0, 30) + ":model=" + JSON.stringify(frame.params?.modelSelection ?? null));
       write({ id: frame.id, result: { accepted: true, sessionId } });
       if (behavior === "silent") continue;
+      if (behavior === "fail") {
+        write({ method: "session/event", params: { sessionId, seq: turns, type: "turn.failed", payload: { error: { code: "invalid_model_request", message: "model config at D:\\secret\\models.cfg is not enabled" } } } });
+        continue;
+      }
       write({ method: "session/event", params: { sessionId, seq: turns, type: "turn.completed", payload: { response: "桩复命#" + turns, resultType: "success" } } });
       continue;
     }
@@ -603,4 +613,116 @@ test("⑬ 会话模式：配了 LAN_PEER_MCP_WAKE_MODE 才发 session/setMode，
   assert.equal(readWakeConfig({ ...base, LAN_PEER_MCP_WAKE_MODE: "YOLO" }).mode, "yolo", "大小写归一");
   assert.equal(readWakeConfig({ ...base, LAN_PEER_MCP_WAKE_MODE: "nonsense" }).mode, null, "不认识的值当没配");
   assert.equal(readWakeConfig({ ...base }).mode, null, "默认不设模式");
+});
+
+test("⑭ 终局失败也复命：turn.failed 变成 wake-failed 报给 leader，路径被脱敏", async () => {
+  const dir = tempDir("fail");
+  const stub = writeStub(dir);
+  const logFile = path.join(dir, "frames.log");
+  process.env.M9_STUB_LOG = logFile;
+  process.env.M9_STUB_BEHAVIOR = "fail";
+  const a = await startNode({ label: "fail-a" });
+  const b = await startNode({
+    label: "fail-b",
+    wake: { node: process.execPath, cli: stub, cwd: dir, channel: "appserver", timeoutMs: 20000, env: process.env },
+  });
+  try {
+    await groupOf(a, b);
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "会失败", instruction: "你好" });
+    const outcome = await b.wg.waking.tick();
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.code, "turn-failed");
+    assert.equal(outcome.final, true, "回合失败是终局，不再重试");
+    const view = await tool(a, "wg_status");
+    assert.equal(view.tasks.byStatus.reported, 1, "终局失败也有一条复命，不许沉默");
+    const ledger = a.wg.taskStore.get(spawned.task.taskId);
+    assert.match(ledger.report.text, /wake-failed：turn-failed/);
+    assert.match(ledger.report.text, /«path»/, "错误消息里的绝对路径要换成 «path»");
+    assert.equal(NO_PATH.some((re) => re.test(ledger.report.text)), false, "失败复命里不得出现文件系统路径");
+  } finally {
+    await a.close();
+    await b.close();
+    delete process.env.M9_STUB_LOG;
+    delete process.env.M9_STUB_BEHAVIOR;
+    removeDir(dir);
+  }
+});
+
+test("⑮ 起跑前失败重试到上限：会话建不起来白试三次，然后放弃并复命", async () => {
+  const dir = tempDir("nocreate");
+  const stub = writeStub(dir);
+  const logFile = path.join(dir, "frames.log");
+  process.env.M9_STUB_LOG = logFile;
+  process.env.M9_STUB_BEHAVIOR = "nocreate";
+  const a = await startNode({ label: "nc-a" });
+  const b = await startNode({
+    label: "nc-b",
+    wake: { node: process.execPath, cli: stub, cwd: dir, channel: "appserver", timeoutMs: 20000, env: process.env },
+  });
+  try {
+    await groupOf(a, b);
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "建不起来", instruction: "你好" });
+    const first = await b.wg.waking.tick();
+    assert.equal(first.ok, false);
+    assert.equal(first.code, "session-create-failed");
+    assert.equal(first.final, false, "第一次失败还在重试额度内，不吵 leader");
+    assert.equal((await tool(a, "wg_status")).tasks.byStatus.reported ?? 0, 0);
+    await b.wg.waking.tick();
+    const last = await b.wg.waking.tick();
+    assert.equal(last.ok, false);
+    assert.equal(last.final, true, "重试到上限就放弃");
+    const view = await tool(a, "wg_status");
+    assert.equal(view.tasks.byStatus.reported, 1, "放弃时要说清楚");
+    const ledger = a.wg.taskStore.get(spawned.task.taskId);
+    assert.match(ledger.report.text, /wake-failed：session-create-failed/);
+    const creates = fs.readFileSync(logFile, "utf8").split("\n").filter((line) => line === "session/create").length;
+    assert.equal(creates, WAKE_ATTEMPT_LIMIT, "每次 tick 一次尝试，共三次");
+    assert.equal(b.wg.waking.stats().attempted, 0, "回合从没真正开跑，attempted 不该记它");
+    assert.equal(await b.wg.waking.tick(), null, "到上限的任务不再被挑中");
+  } finally {
+    await a.close();
+    await b.close();
+    delete process.env.M9_STUB_LOG;
+    delete process.env.M9_STUB_BEHAVIOR;
+    removeDir(dir);
+  }
+});
+
+test("⑯ 打断之后开全新会话：旧回合的事件没有机会漂进下一条任务", async () => {
+  const dir = tempDir("fresh");
+  const stub = writeStub(dir);
+  const logFile = path.join(dir, "frames.log");
+  process.env.M9_STUB_LOG = logFile;
+  process.env.M9_STUB_BEHAVIOR = "silent";
+  const a = await startNode({ label: "fresh-a" });
+  const b = await startNode({
+    label: "fresh-b",
+    wake: { node: process.execPath, cli: stub, cwd: dir, channel: "appserver", timeoutMs: 30000, env: process.env },
+  });
+  try {
+    await groupOf(a, b);
+    const first = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "会被打断", instruction: "干很久" });
+    const pending = b.wg.waking.tick();
+    await sleep(150);
+    b.wg.taskStore.merge([{ ...first.task, status: "interrupted", interruptReason: "别做了" }]);
+    await b.wg.waking.tick();
+    assert.equal((await pending).code, "wake-cancelled");
+
+    // 新任务必须落在一条**全新**的会话上（旧会话已 stop+drop），而不是旧会话里接着说。
+    process.env.M9_STUB_BEHAVIOR = "ok";
+    await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "第二条", instruction: "第二条" });
+    const second = await b.wg.waking.tick();
+    assert.equal(second.ok, true, "新任务在全新会话上正常复命");
+    const lines = fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean);
+    assert.equal(lines.filter((line) => line === "session/create").length, 2, "打断后要开第二条会话");
+    assert.equal(lines.includes("session/stop"), true, "旧会话被 stop 过，不留服务端孤儿回合");
+    const view = await tool(a, "wg_status");
+    assert.equal(view.tasks.byStatus.reported, 1, "被打断的不复命，第二条正常复命");
+  } finally {
+    await a.close();
+    await b.close();
+    delete process.env.M9_STUB_LOG;
+    delete process.env.M9_STUB_BEHAVIOR;
+    removeDir(dir);
+  }
 });

@@ -243,18 +243,22 @@ test("④ 唤醒途中任务被打断：杀子进程，不复命", async () => {
   }
 });
 
-test("⑤ 超时收手：子进程不返回时按 wake-timeout 结束，且不复命", async () => {
+test("⑤ 超时收手：子进程不返回时按 wake-timeout 结束，并复命 wake-failed 说清楚", async () => {
   const spawnStub = () => fakeChild({ auto: false });
   const a = await startNode({ label: "TO-a" });
   const b = await startNode({ label: "TO-b", wake: { ...WAKE_SPEC, timeoutMs: 20 }, wakeSpawn: spawnStub });
   try {
     await groupOf(a, b);
-    await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "超时", instruction: "你好" });
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "超时", instruction: "你好" });
     const outcome = await b.wg.waking.tick();
     assert.equal(outcome.ok, false);
     assert.equal(outcome.code, "wake-timeout");
+    // M10.1：失败不许沉默 —— leader 看到的是一条 wake-failed 复命，而不是任务永远停在 assigned。
     const leaderView = await tool(a, "wg_status");
-    assert.equal(leaderView.tasks.byStatus.reported ?? 0, 0);
+    assert.equal(leaderView.tasks.byStatus.reported ?? 0, 1, "终局失败要复命说清楚");
+    const ledger = a.wg.taskStore.get(spawned.task.taskId);
+    assert.match(ledger.report.text, /wake-failed：wake-timeout/);
+    assert.equal(NO_PATH.some((re) => re.test(ledger.report.text)), false, "失败复命里不得出现路径");
   } finally {
     await a.close();
     await b.close();
@@ -331,11 +335,14 @@ test("⑧ 坏输出与递归护栏：拿不到 response 不算成功，depth=1 �
   const b = await startNode({ label: "bad-b", wake: WAKE_SPEC, wakeSpawn: () => fakeChild({ stdout: "not json at all\n" }) });
   try {
     await groupOf(a, b);
-    await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "坏输出", instruction: "你好" });
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "坏输出", instruction: "你好" });
     const outcome = await b.wg.waking.tick();
     assert.equal(outcome.ok, false);
     assert.equal(outcome.code, "bad-output");
-    assert.equal((await tool(a, "wg_status")).tasks.byStatus.reported ?? 0, 0);
+    // M10.1：坏输出是终局失败，要复命 wake-failed；不是悄悄把任务留在 assigned。
+    assert.equal((await tool(a, "wg_status")).tasks.byStatus.reported ?? 0, 1, "坏输出也要复命说清楚");
+    const ledger = a.wg.taskStore.get(spawned.task.taskId);
+    assert.match(ledger.report.text, /wake-failed：bad-output/);
   } finally {
     await a.close();
     await b.close();
@@ -453,6 +460,42 @@ test("⑫ 可选模型白名单（M10）：能选 provider 也能选模型，白
     fs.writeFileSync(file, JSON.stringify({ channel: "cli", cli: "/fake/zcode.cjs", cwd: "/fake/ws" }), "utf8");
     assert.equal(runner.selectionFor({ taskId: "t4" }).selection, null);
     assert.deepEqual(runner.stats().models, []);
+  } finally {
+    runner.close();
+    removeDir(dir);
+  }
+});
+
+test("⑬ 热加载保留 stateDir：wake.json 改动重建 spec 后，子进程身份隔离不丢", async () => {
+  const dir = tempDir("statedir");
+  const file = path.join(dir, "wake.json");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const seen = [];
+  const runner = createWakeRunner({
+    spec: null,
+    configFile: file,
+    stateDir,
+    configReloadMs: 0,
+    spawnImpl: (cmd, args, opts) => {
+      seen.push(opts);
+      return fakeChild({ stdout: '{"response":"好"}' });
+    },
+    log: () => {},
+  });
+  try {
+    fs.writeFileSync(file, JSON.stringify({ channel: "cli", cli: "/fake/zcode.cjs", cwd: "/fake/ws" }), "utf8");
+    assert.equal(runner.isEnabled(), true);
+    assert.equal((await runner.run({ taskId: "t-iso-1", title: "隔离", instruction: "你好" })).ok, true);
+    assert.equal(seen[0]?.env?.LAN_PEER_MCP_STATE_DIR, path.join(stateDir, "wake-child"), "子进程拿一次性身份目录");
+    assert.equal(seen[0]?.env?.LAN_PEER_MCP_PORT, "0", "子进程拿临时端口");
+    // 热加载（mtime 变化）会用文件内容整个重建 spec —— stateDir 必须带回去，否则隔离静默失效。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fs.writeFileSync(file, JSON.stringify({ channel: "cli", cli: "/fake/zcode.cjs", cwd: "/fake/ws2" }), "utf8");
+    assert.equal((await runner.run({ taskId: "t-iso-2", title: "隔离二", instruction: "你好" })).ok, true);
+    assert.equal(seen[1]?.cwd, "/fake/ws2", "热加载确实生效（换到了新 cwd）");
+    assert.equal(seen[1]?.env?.LAN_PEER_MCP_STATE_DIR, path.join(stateDir, "wake-child"), "热加载后隔离仍在");
+    assert.equal(seen[1]?.env?.LAN_PEER_MCP_PORT, "0");
   } finally {
     runner.close();
     removeDir(dir);

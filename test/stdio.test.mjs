@@ -114,7 +114,7 @@ test("stdio handshake: initialize / initialized / tools/list / tools/call wg_sta
     assert.equal(init.result.protocolVersion, "2025-11-25");
     assert.deepEqual(init.result.capabilities, { tools: {} });
     assert.equal(init.result.serverInfo.name, "lan-peer-mcp");
-    assert.equal(init.result.serverInfo.version, "0.0.6-alpha");
+    assert.equal(init.result.serverInfo.version, "0.0.7-alpha");
 
     assert.deepEqual(
       listed.result.tools.map((tool) => tool.name),
@@ -235,7 +235,7 @@ test("M1 stdio: two runs share instanceId, differ by runId, and wg_status carrie
     assert.ok(statusA.identity.displayName.length > 0);
     assert.deepEqual(statusA.server, {
       name: "lan-peer-mcp",
-      version: "0.0.6-alpha",
+      version: "0.0.7-alpha",
       protocolVersion: "2025-11-25",
     });
     assert.deepEqual(statusA.stateDir, { exists: true });

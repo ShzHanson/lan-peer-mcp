@@ -25,7 +25,7 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.0.6-alpha";
+export const SERVER_VERSION = "0.0.7-alpha";
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({
