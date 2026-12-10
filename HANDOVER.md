@@ -1,7 +1,7 @@
 # lan-peer-mcp · 交接文档
 
 > 状态：**M0–M10 完成 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **106 条（105 pass / 1 skipped：Windows 无 POSIX 权限位）**
-> 版本 `0.0.4-alpha`（M8 唤醒器 + M9 app-server 通道）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 版本 `0.0.6-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -116,9 +116,23 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **白名单**：`<stateDir>/wake.json` 的 `models: [{provider, model, reasoning?}]`（第一条为默认），或 env `LAN_PEER_MCP_WAKE_MODELS`。任务记录多出 `model`（`provider/model`，字段表末尾），`wg_spawn` 多出可选参数 `model`。
 - **白名单外不唤醒**：成员 `selectionFor(task)` 拒绝，并把拒绝写进复命正文（不让 leader 以为它在干活）。
 - **配置改文件、热加载**：ZCode **不把** `mcp.servers[].env` 传给子进程（实测），所以配置改为 `wake.json` + mtime 热加载（1s 节流），改配置不必重启客户端；文件坏了保持现状。
-- **真机验收**（2026-12-10）：`wg_spawn(model:"bigmodel-api/GLM-5.4")` → `reported`「收到」；`wg_spawn(model:"bigmodel-api/GLM-9")` → 复命 `model-not-allowed：… 可选模型：bigmodel-api/GLM-5.4, bigmodel-api/GLM-5.3, deepseek/deepseek-flash。任务未执行。`（未消耗模型调用）。
+- **真机验收**（2026-12-10）：`wg_spawn(model:"bigmodel-api/GLM-5.4")` → `reported`「收到」；`wg_spawn(model:"bigmodel-api/GLM-9")` → 复命 `model-not-allowed：… 可选模型：bigmodel-api/GLM-5.4, bigmodel-api/GLM-5.3, deepseek/deepseek-flash。任务未执行。`（未消耗模型调用）；随后同一条会话被下一条任务复用（会话数不变、两次模型调用记在同一 sessionId 上）——「同一会话多轮」得到实证。
 - **修掉的坑**：app-server 死掉后仍复用死 client → 后续任务瞬间失败（现在传输失败即丢会话重建）。
-- **已知未做**：成员心跳广播白名单 + leader 侧预检；传输层失败允许重试一次。
+- **默认模型（用户 2026-12-10 定）**：`bigmodel-api/GLM-5.3-Flash`（额度多），GLM-5.4 退为备选。已写进 `<stateDir>/wake.json` 的 `models[0]` 与旧字段 `model`。
+- **直连探针结论**：`session/send` 带 `{bigmodel-api, GLM-5.3-Flash, reasoningLevel:"high"}` 被服务端接受（`accepted:true`），所以 flash 本身可用；它当时没跑起来是成员侧唤醒器卡住，不是模型问题。
+- **已知未做（按影响排序）**：
+  1. **in-flight 泄漏**：一条 run 结束后若清理不彻底，后续任务永远排不上（实测：11:38 成功后连续两条任务停在 `assigned`、`model_usage` 无记录）。这是当前最影响可用性的缺陷。
+  2. **一条任务建两个会话**的窗口（11:35:30 / 11:36:32）：串行护栏在"会话刚被丢弃"的瞬间没兜住。
+  3. **失败不重试**：每个 `taskId` 只尝试一次，传输层/配置类失败会把任务永久作废。
+  4. 成员心跳广播白名单 + leader 侧预检（现在是"送达后由成员拒绝并复命"）。
+
+### 接手续做（2026-12-10 交接点）
+
+- **现状**：`0.0.6-alpha` 已装到 `C:\tools\lan-peer-mcp`（旧版按 `lan-peer-mcp.bak-<ts>` 保留）；DSH 侧与 ZCode 侧都已重启加载 0.0.6；组 `3debd229` 里成员 `0c5cb7a4` 在线。
+- **唤醒配置唯一入口**：`C:\Users\user\.lan-peer-mcp\wake.json`（热加载，改完 ≤5 秒生效，不必重启 ZCode）。字段：`channel` / `cli` / `cwd` / `node` / `mode` / `providerConfig` / `timeoutMs` / `models[]`（第一条为默认）/ 兼容旧字段 `model`+`reasoning`。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 106 条 / 105 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **下一件该做的事**：修上面第 1 条（in-flight 泄漏）。它的复现是"一次成功唤醒之后，下一条任务不再触发唤醒"，定位在 `lib/wake-runner.mjs` 的 `settle()/inflight` 与 `lib/wg-runtime.mjs` 的 `wakeTick()` 之间。
+- **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
 
@@ -154,7 +168,9 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode 已验证（`zcode 0.18.0`）；Claude 等无 CLI 的客户端仍只能「排队 + 通知」。唤醒产生的新会话在桌面端**重启后**才可见。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
-10. **M9 的权限请求默认拒绝**（见上），需要工具的任务会降级；放开前要先探清 decision 取值。
+10. **M9 的权限请求默认拒绝**（见上，配 `mode:"yolo"` 时不产生权限询问），需要工具的任务会降级。
+11. **M10 唤醒器三个待修缺陷**（详见「M10」一节的"已知未做"）：in-flight 泄漏导致后续任务排不上、一条任务可能建两个会话、失败不重试。
+12. **DSH 桌面 renderer 会 OOM**：2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`（dsh-desktop 0.2.2-rc.5 / Electron 44.7.0）。长会话 + 大块工具输出是诱因，控制单轮输出、长会话定期重开。
 
 ## 与 lan-peers 的关系
 
