@@ -1,9 +1,10 @@
 // M11 验收用例（PLAN §6.6「CLI 通道定稿」）：唤醒器第三条通道 `claude`。
 //
-// 覆盖七件事：spawn 形状（直接 spawn exe，不套 node 前缀）、成功解析（stderr 的
+// 覆盖九件事：spawn 形状（直接 spawn exe，不套 node 前缀）、成功解析（stderr 的
 // unrecognized_model 是噪音，绝不参与判定）、--resume 续聊与 --name、异常收尾一律丢弃
 // 会话（bad-output / 超时 / cancel 之后下一条任务不带 --resume）、白名单模型的 --model
-// 映射（取 modelKey 第一个 "/" 之后的部分）、attempted 语义与 cli 一致、hasSession 视图。
+// 映射（取 modelKey 第一个 "/" 之后的部分）、attempted 语义与 cli 一致、hasSession 视图、
+// 被 Desktop 污染的 env（ANTHROPIC_*）在 claude 通道整批剥掉而 cli 通道照旧。
 //
 // 全部走假子进程（fakeChild），绝不真跑 claude。
 
@@ -353,5 +354,61 @@ test("claude ⑦ hasSession：claude 会话在手为 true，异常收尾与 clos
   } finally {
     runner.close();
     assert.equal(runner.stats().hasSession, false, "close() 之后也没有会话");
+  }
+});
+
+// —— 真机 bug 修复：子进程凭据不得被宿主 env 污染 ——
+// 现象：成员进程由 Claude Desktop 拉起，Desktop 往 env 注入它自己 Cowork 网关的
+// ANTHROPIC_*（BASE_URL/AUTH_TOKEN/…）；headless claude 的 env 优先级高于共享配置目录
+// settings.json 的 env 块（那里才存着本机能用的凭据），照单全收 → authentication_failed。
+
+test("claude ⑧ 被污染的 env：ANTHROPIC_* 整批剥掉，其余键原样保留，隔离三件套照旧", async () => {
+  const { runner, calls } = runnerWithChildren({
+    spec: {
+      ...CLAUDE_SPEC,
+      stateDir: "/fake/state",
+      env: { ANTHROPIC_AUTH_TOKEN: "sk-x", ANTHROPIC_BASE_URL: "https://evil.example", HOME: "/keep", LANG: "keep" },
+    },
+  });
+  try {
+    assert.equal((await runner.run({ taskId: "c8-a", instruction: "你好" })).ok, true);
+    assert.equal(calls.length, 1);
+    const childEnv = calls[0].options.env;
+    for (const key of Object.keys(childEnv)) {
+      assert.ok(!key.startsWith("ANTHROPIC_"), `子 env 不得残留任何 ANTHROPIC_* 键（发现 ${key}）`);
+    }
+    assert.equal(childEnv.ANTHROPIC_AUTH_TOKEN, undefined, "Desktop 注入的 token 不进子进程");
+    assert.equal(childEnv.ANTHROPIC_BASE_URL, undefined, "Desktop 注入的网关地址不进子进程");
+    assert.equal(childEnv.HOME, "/keep", "非 ANTHROPIC_* 键原样保留");
+    assert.equal(childEnv.LANG, "keep");
+    assert.equal(childEnv[WAKE_DEPTH_ENV], "1", "防递归标记照旧");
+    assert.ok(String(childEnv.LAN_PEER_MCP_STATE_DIR).endsWith("wake-child"), "stateDir 隔离照旧");
+    assert.equal(childEnv.LAN_PEER_MCP_PORT, "0", "PORT=0 隔离照旧");
+  } finally {
+    runner.close();
+  }
+});
+
+test("claude ⑨ 对照（cli 通道）：同样被污染的 env 时 ANTHROPIC_* 原样保留，现行行为不变", async () => {
+  const { runner, calls } = runnerWithChildren({
+    spec: {
+      ...CLAUDE_SPEC,
+      channel: "cli",
+      env: { ANTHROPIC_AUTH_TOKEN: "sk-x", ANTHROPIC_BASE_URL: "https://evil.example", HOME: "/keep", LANG: "keep" },
+    },
+    children: [() => fakeChild({ stdout: `${JSON.stringify({ response: "cli 回复" })}\n` })],
+  });
+  try {
+    assert.equal(runner.stats().channel, "cli");
+    assert.equal((await runner.run({ taskId: "c9-a", instruction: "你好" })).ok, true);
+    assert.equal(calls.length, 1);
+    const childEnv = calls[0].options.env;
+    assert.equal(childEnv.ANTHROPIC_AUTH_TOKEN, "sk-x", "cli 通道不剥 ANTHROPIC_*");
+    assert.equal(childEnv.ANTHROPIC_BASE_URL, "https://evil.example");
+    assert.equal(childEnv.HOME, "/keep");
+    assert.equal(childEnv.LANG, "keep");
+    assert.equal(childEnv[WAKE_DEPTH_ENV], "1");
+  } finally {
+    runner.close();
   }
 });
