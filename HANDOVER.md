@@ -151,7 +151,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 ### 接手续做（2026-12-10 交接点）
 
 - **现状**：`0.0.8-alpha` 已在本机两侧运行（ZCode 7788 与 DSH 7789 重启后均已加载 0.0.8）。**组 `3debd229` 的 leader 已由 DSH 移交给 `0c5cb7a4`（ZCode 侧，2026-12-10 13:0xZ，`wg_transfer_leader`）**：完整账本 10 条任务随移交落地，DSH（`3c11014a`）降为成员、当前离线。**M10 真机验收已通过（2026-12-10）**：`node scripts/m10-acceptance-e2e.mjs`——S1 默认 flash 任务 8 秒复命「收到」（事故路径反转成功）、S2 leader 预检拒白名单外模型且不建任务、S3 指定 GLM-5.4 六秒复命（失败后恢复力）、S1/S3 共用一条会话（`session/create` 仅 1 次）。验收脚本可重复跑（真实模型调用，会花钱）。
-- **未 push**：`ae777b1`（M10 验收脚本 + 本节更新）因 github.com 连接失败滞留本地（2026-12-10 21:2x），网络恢复后 `git push origin main` 即可。
+- **未 push**：`ae777b1` / `daf41f9` / `d8657a9`（M10 验收脚本、M11 wg_invite_code、文档）因 github.com 连接失败滞留本地（2026-12-10 21:5x），网络恢复后 `git push origin main` 即可。
 - **唤醒配置唯一入口**：`C:\Users\user\.lan-peer-mcp\wake.json`（热加载，改完 ≤5 秒生效，不必重启 ZCode）。字段：`channel` / `cli` / `cwd` / `node` / `mode` / `providerConfig` / `timeoutMs` / `models[]`（第一条为默认）/ 兼容旧字段 `model`+`reasoning`。
 - **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 117 条 / 116 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **下一件该做的事**：M11 接入 Claude Code——计划已与用户对齐（P0 探针 → 冻结 PLAN §6.6 → P1 单发唤醒 → P2 会话连续 → P3 模型映射 → P4 文档验收，编码全部走子代理，P1–P3 因同动 wake-runner.mjs 必须串行）；M7 编号仍保留给 Web 面板（PLAN §6.1，细节另议）。小坑候选：attemptSeq 推进后让到顶任务复活。
