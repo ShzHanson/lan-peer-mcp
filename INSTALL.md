@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.0.4-alpha`（M0–M9 已验收，103 条测试；含 DSH 插件面）。
+> 状态：`0.0.12-alpha`（M0–M11，132 条测试；含 DSH 插件面与三通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`）。
 
 ## 0. 前置
 
@@ -20,9 +20,9 @@ node <仓库路径>\mcp\server.mjs
 
 ```
 cd <仓库路径>
-npm pack                       # 产出 lan-peer-mcp-0.0.4-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
+npm pack                       # 产出 lan-peer-mcp-0.0.12-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
 mkdir C:\tools\lan-peer-mcp
-tar xzf lan-peer-mcp-0.0.4-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
+tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
 ```
 
 ## 2. 环境变量（都可省略）
@@ -56,16 +56,28 @@ tar xzf lan-peer-mcp-0.0.4-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 
 > ZCode 上游明确警告过：**不要**把 OpenCode 风格的 `"command": ["npx", "..."]` 整串粘进来 —— 字段是分开的 `command` + `args[]`。
 
-### Claude Desktop / 其它 MCP 客户端
+### Claude Desktop（Cowork / Code 会话）与其它 MCP 客户端
 
-`claude_desktop_config.json` 里的 `mcpServers` 用同样的形状（`command` + `args`），把路径换成你的：
+注意：Claude Desktop 有**两个挂载面**——聊天面读 `%APPDATA%\Claude\claude_desktop_config.json`，而**干活的 Cowork / Code 会话读 `~/.claude.json` 顶层的 `mcpServers`**（其余 MCP 客户端各有各的配置文件，形状相同：`command` + `args`）。要入组干活挂后者：
 
 ```json
 { "mcpServers": { "lan-peer-mcp": {
   "command": "node",
-  "args": ["C:\\tools\\lan-peer-mcp\\mcp\\server.mjs"]
+  "args": ["C:/tools/lan-peer-mcp/mcp/server.mjs"],
+  "env": {
+    "LAN_PEER_MCP_STATE_DIR": "C:/Users/<你>/.lan-peer-mcp-claude",
+    "LAN_PEER_MCP_PORT": "0"
+  }
 } } }
 ```
+
+三条实测注意（2026-12-10，Desktop 6.x）：
+
+1. **改 `~/.claude.json` 前必须完全退出应用**——它被应用活跃重写，开着改会被覆盖回去。
+2. Claude 会把 `env` 传给 MCP 子进程（比 ZCode 规矩）。独立 `STATE_DIR` 给它不撞车的身份，`PORT=0` 让系统分配端口——同机第二个客户端实例必须这样做，都用默认 7788 会让后启动的 transport 直接拒绝工作。
+3. Desktop 6.x 对第三方本地 MCP 有审批门控：配置后没自动加载时，去设置里的连接器 / 允许列表找 `lan-peer-mcp` 点允许。
+
+各客户端的完整互联经验（唤醒配置、会话列表可见性、配对码、多机协作）见 §7。
 
 ## 4. 冒烟测试（不装客户端也能验）
 
@@ -94,3 +106,34 @@ tar xzf lan-peer-mcp-0.0.4-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 | `wg_create` 返回 `transport-unavailable` | 端口被占 | 换 `LAN_PEER_MCP_PORT`，`wg_status.transport.reason` 会写明原因 |
 | 同机第二个进程起不来 | 抢 7788 | 两个进程各给一个端口 |
 | 成员看不到阶段总结 | 它离线时阶段已关闭 | 该成员恢复后**下一次心跳会自动补发**（只补最近一次） |
+
+## 7. 与不同客户端互联的实测经验（多机协作）
+
+典型形态：一台做 leader（派工），其它做 member（干活）。任何挂了本 MCP 的客户端都能入组，但各家的挂载方式与坑不同——以下全部真机实测过（2026-12-10）。
+
+**通用规则（先读这个）**
+
+- 一个 `STATE_DIR` = 一个身份。同机多个客户端：各自独立的 `STATE_DIR` + `LAN_PEER_MCP_PORT=0`。
+- **配对码只在 leader 进程内存里**（不落盘）。给已存在的组加新成员：leader 调 `wg_invite_code` 发新码（10 分钟有效）→ 新成员 `wg_join(code, leader的endpoint)` → leader `wg_approve`。0.0.8 及更早的 leader 只能在建组时发一次码，发完就没了。
+- 客户端重启后成员的随机端口会变，leader 记的旧端点失效——**不影响任务投递**（成员心跳时主动拉取），只是 leader 主动推送会失败一次。
+- 升级版本后必须重启对应客户端：运行中的进程持有旧代码，改盘上的文件不生效。
+
+**ZCode**（实测 0.18+）
+
+- 挂载见 §3。坑：ZCode **不把 env 传给 MCP 子进程**——凡是想用 env 配置的功能（如唤醒）都改用状态目录里的 `wake.json`（热加载，改完几秒生效，不必重启）。
+- 唤醒：`<STATE_DIR>/wake.json`，`channel` 选 `cli`（`zcode -p`，一条任务一个会话）或 `appserver`（长驻 app-server，多任务共用一条会话接着聊）。唤醒起的新会话在 ZCode 桌面端**重启后**才出现在会话列表。
+- 坑：换版本必须重启 ZCode。
+
+**Claude Desktop（Cowork / Code 会话）**（实测 Desktop 6.x + claude 2.1.329）
+
+- 挂载见 §3 的 `~/.claude.json`，注意完全退出后再改。
+- 唤醒：`<STATE_DIR>/wake.json`，`channel: claude`，`cli` 指 `claude.exe`（原生 exe，唤醒器直接 spawn），`cwd` 决定唤醒会话归入哪个项目。唤醒器会自动剥离 Desktop 注入的 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR`——不剥的话 headless claude 拿到的是 Desktop 会话的凭据，认证必失败。
+- **会话列表**：`-p` 无头会话**不进** Desktop 会话列表（cwd 与工作区相同也不进）。要可见：`claude --bg "<任务>"` 起后台会话 → 跑完 `claude stop <id>` → Desktop 会**自动弹出「Import session」**，点一次导入即可；导入后的会话由 Desktop 托管，后续从 CLI `claude -p "<消息>" --resume <sessionId>` 续聊，Desktop 里跟着显示。
+
+**DSH 桌面版**
+
+- 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction，端口 7789。详见仓库 `cordis.patch.yml`。
+
+**任务派发与模型**
+
+- `wg_spawn` 可带 `model`（须在该成员广播的白名单内，否则 leader 直接拒绝、不建任务）；不带则用成员白名单第一条。白名单在成员侧 `wake.json` 的 `models[]` 里配，随心跳广播给 leader。

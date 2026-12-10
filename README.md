@@ -20,6 +20,8 @@
 
 `args` 用 `mcp/server.mjs` 的绝对路径。进程由客户端拉起、agent 退出即退出（无守护进程，见 PLAN §3.2）。
 
+> 安装、多客户端同机挂载、各客户端（ZCode / Claude Desktop / DSH）的互联实测经验与坑，见 **`INSTALL.md`**（§3 登记细节、§7 按客户端的互联经验）。
+
 ## 监听面（务必知道的三件事）
 
 - 默认监听 **`0.0.0.0:7788`**，即**整个局域网可达**（不是只回环）；用 `LAN_PEER_MCP_HOST` / `LAN_PEER_MCP_PORT` 改。
