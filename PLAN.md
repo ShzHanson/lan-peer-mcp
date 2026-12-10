@@ -319,7 +319,7 @@ B(需要)          leader                     A(持有)
 
 - `claude -p` 无头会话**不进** Desktop 会话列表：三次唤醒会话都看不到，其中两次的 cwd 与 Desktop 工作区（`D:/DS-Harness`）相同。早期「按 cwd 项目分组即可见」的推断是错的。导入弹窗当时只数出 1 个可导入会话，就是那个 `--bg` 会话；同组的 `-p` 会话没有被数进去（所以 `-p` 大概率不可导入，这是由数量推断的，没有单独验证）。
 - `claude --bg <任务>` 起的后台会话会登记到 `claude agents`（`kind: background`）。任务完成后是 `state: done`，但会话保持存活，要用 `claude stop <id>` 才退出。
-- 会话退出后，Desktop 提供「Import N Claude Code session?」（保留历史与权限模式，不含权限授予与归档状态）。会话仍在运行时导入被拒：`1 session is still running outside this app`。弹窗是自动出现还是要点某个入口，尚未确认。
+- 会话退出后，Desktop 提供「Import N Claude Code session?」（保留历史与权限模式，不含权限授予与归档状态）。会话仍在运行时导入被拒：`1 session is still running outside this app`。实测到一次：后台会话停止后，Desktop 自己弹出了导入提示（用户确认没有点任何入口）。所以每条新的唤醒会话预计需要用户点一次「Import session」；是否每次都自动弹，只观察到这一次。
 - 导入后该会话改由 Desktop 托管（登记变成 `kind: interactive`）。此时 `claude -p <消息> --resume <sessionId>` 仍写进同一条会话（`session_id` 不变、记得上文），Desktop 里能看到后续轮次。
 - `--bg --resume <id>`：帮助文档说会话已在运行时会「启动一份副本并说明」，未实测。
 - **对唤醒通道的含义（未实现）**：首条任务用 `--bg` 起，完成后 `claude stop`，结果从 transcript（`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`）的末条助手正文取；后续任务用 `-p --resume` 接在同一条会话上。0.0.12 的 claude 通道是纯 `-p`，它的会话不进列表。
