@@ -313,6 +313,18 @@ B(需要)          leader                     A(持有)
 - attempted 语义与 cli 通道一致：spawn 成功即记（token 可能已烧）。
 - 已知边界：每次无头调用固定吃 ~14k input tokens（`--bare`/`--system-prompt` 裁剪未实测）；permission-mode 不做映射（`--permission-prompts none` 兜底，触发询问的操作一律自动拒）；transcript 有自动清理策略（疑似 30 天），会话列表会自然老化。
 
+**P2：后台会话模式定稿（2026-12-10 深夜，第二次探针实测后）**
+
+实测要点（coder 子代理探针，5 次真实调用）：launcher `claude --bg "<任务>" --name "<标题>"` exit 0，stdout 出 `backgrounded · <8位id>`（正则 `/backgrounded\s*·\s*([0-9a-fA-F]{8})/`），`Starting background service…` 在 stderr；`--name` 全程保持（自动 AI 标题只在无 --name 时异步替换）。注册表 `claude agents --json` 单次 ~0.6s，后台条目 `state: working → done`（早期条目无 pid/status，勿依赖），**失败是 `state:"blocked"`**（如未登录），不是报错退出；注册表按 CLAUDE_CONFIG_DIR 隔离（轮询 env 必须与启动一致）；条目消失=已停（默认列表只含存活会话）。`claude stop <id>` ~1s、幂等（done 与 working 都适用），**done 后必须 stop 否则 worker 进程驻留**；`claude rm` 不幂等（rc=1 视为已清）。结果与失败原因都在 transcript（`~/.claude/projects/*/<sessionId>.jsonl`，sessionId 首段=short id，通配定位最稳）：最后一条 assistant text 是回答，但**synthetic 错误消息（`isApiErrorMessage:true`/`error` 字段）必须按失败处理**，不能当回答。`--bg` 对未信任 cwd 硬失败（exit 1 + "Workspace not trusted"，需一次性交互接受）；`--dangerously-skip-permissions` 有未接受的免责声明门槛，不要默认带。禁止按映像名杀 claude.exe（Desktop 进程同名）。
+
+通道改造（channel `claude` v2）：
+
+- **首条任务（无会话 id）**：spawn `claude --bg "<instruction>" --name "<task.title 或 taskId>"` → 解析 shortId → 轮询 `claude agents --json`（间隔 3s，env 与启动一致）按 `id===shortId` 匹配：`working` 继续；`done` → 从 transcript 取回答（synthetic/error 视为失败）→ `claude stop` → 记 sessionId → 复命；`blocked` → 从 transcript 取 error 文案 → `claude stop` → 失败复命（code `claude-blocked`）；超时（timeoutMs）→ `claude stop` → wake-timeout；launcher exit 1 + "Workspace not trusted" → code `workspace-untrusted`（retryable:false，需人工一次性接受信任）。
+- **后续任务（有会话 id）**：沿用 0.0.12 的 `-p --resume <sessionId> --output-format json`（实测写同一条会话、Desktop 跟随显示）。
+- **异常收尾**：cancel/超时 → `claude stop` + 丢弃会话 id（M10.1 同款）；done 正常保留 id 供续聊。
+- **可见性闭环**：stop 后 Desktop 自动弹「Import session」（每条新会话用户点一次）；导入后 `-p --resume` 的后续轮次 Desktop 实时显示（均已用户肉眼确认）。
+
+
 **CLI 通道验收口径**：fake-child 单测钉住 args/解析/resume/异常丢弃（test/claude.test.mjs，11 条）；真机端到端已于 2026-12-10 通过（0.0.12）：leader 离线派工 → 成员心跳拉取 → 自动唤起 headless claude → 复命「收到」。
 
 **Desktop 列表可见性（2026-12-10 实测，用户肉眼确认）**
