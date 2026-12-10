@@ -4,7 +4,8 @@
 // unrecognized_model 是噪音，绝不参与判定）、--resume 续聊与 --name、异常收尾一律丢弃
 // 会话（bad-output / 超时 / cancel 之后下一条任务不带 --resume）、白名单模型的 --model
 // 映射（取 modelKey 第一个 "/" 之后的部分）、attempted 语义与 cli 一致、hasSession 视图、
-// 被 Desktop 污染的 env（ANTHROPIC_*）在 claude 通道整批剥掉而 cli 通道照旧。
+// 被 Desktop 污染的 env（ANTHROPIC_* / CLAUDE_CODE_* / CLAUDE_CONFIG_DIR）在 claude 通道
+// 整批剥掉（CONFIG_DIR 回填共享真目录）而 cli 通道照旧。
 //
 // 全部走假子进程（fakeChild），绝不真跑 claude。
 
@@ -407,6 +408,78 @@ test("claude ⑨ 对照（cli 通道）：同样被污染的 env 时 ANTHROPIC_*
     assert.equal(childEnv.ANTHROPIC_BASE_URL, "https://evil.example");
     assert.equal(childEnv.HOME, "/keep");
     assert.equal(childEnv.LANG, "keep");
+    assert.equal(childEnv[WAKE_DEPTH_ENV], "1");
+  } finally {
+    runner.close();
+  }
+});
+
+// —— 真机 bug 修复（第二个 env 缺陷）：headless claude 读不到登录态 ——
+// 现象：成员进程由 Claude Desktop 拉起，Desktop 往 env 注入 CLAUDE_CONFIG_DIR（指向 Desktop
+// 自己的私有管理目录）与一批 CLAUDE_CODE_* 功能性标记；headless claude 的子进程继承后读不到
+// ~/.claude 里的凭据、登录态与 settings.json env 块，直接 `Not logged in`。实测：干净 env 下
+// `claude auth status` → loggedIn:true；`CLAUDE_CONFIG_DIR=<空目录> claude auth status` →
+// loggedIn:false，复现完全吻合。修法：剥 CLAUDE_CODE_* 前缀；剥 CLAUDE_CONFIG_DIR 后显式回填
+// <homedir>/.claude，凭据与登录态永远从共享真配置目录读。
+
+test("claude ⑩ 双重污染：CLAUDE_CONFIG_DIR 回填 homedir/.claude，CLAUDE_CODE_* 与 ANTHROPIC_* 整批剥掉，隔离照旧", async () => {
+  const { runner, calls } = runnerWithChildren({
+    spec: {
+      ...CLAUDE_SPEC,
+      stateDir: "/fake/state",
+      env: {
+        CLAUDE_CONFIG_DIR: "D:/elsewhere",
+        CLAUDE_CODE_SESSION: "abc",
+        ANTHROPIC_AUTH_TOKEN: "sk-x",
+        HOME: "/keep",
+        LANG: "keep",
+      },
+    },
+  });
+  try {
+    assert.equal((await runner.run({ taskId: "c10-a", instruction: "你好" })).ok, true);
+    assert.equal(calls.length, 1);
+    const childEnv = calls[0].options.env;
+    assert.equal(
+      childEnv.CLAUDE_CONFIG_DIR,
+      path.join(os.homedir(), ".claude"),
+      "Desktop 注入的私有目录被剥掉，回填为共享真配置目录",
+    );
+    for (const key of Object.keys(childEnv)) {
+      assert.ok(!/^claude_code_/i.test(key), `子 env 不得残留任何 CLAUDE_CODE_* 键（发现 ${key}）`);
+      assert.ok(!key.startsWith("ANTHROPIC_"), `子 env 不得残留任何 ANTHROPIC_* 键（发现 ${key}）`);
+    }
+    assert.equal(childEnv.CLAUDE_CODE_SESSION, undefined, "Desktop 会话的功能性标记不进子进程");
+    assert.equal(childEnv.ANTHROPIC_AUTH_TOKEN, undefined);
+    assert.equal(childEnv.HOME, "/keep", "无关键原样保留");
+    assert.equal(childEnv.LANG, "keep");
+    assert.equal(childEnv[WAKE_DEPTH_ENV], "1", "防递归标记照旧");
+    assert.ok(String(childEnv.LAN_PEER_MCP_STATE_DIR).endsWith("wake-child"), "stateDir 隔离照旧");
+    assert.equal(childEnv.LAN_PEER_MCP_PORT, "0", "PORT=0 隔离照旧");
+  } finally {
+    runner.close();
+  }
+});
+
+test("claude ⑪ 大小写变体：小写 claude_config_dir 同样剥掉并回填（与 /^anthropic_/i 同款健壮性）", async () => {
+  const { runner, calls } = runnerWithChildren({
+    spec: {
+      ...CLAUDE_SPEC,
+      stateDir: "/fake/state",
+      env: { claude_config_dir: "D:/elsewhere", HOME: "/keep" },
+    },
+  });
+  try {
+    assert.equal((await runner.run({ taskId: "c11-a", instruction: "你好" })).ok, true);
+    assert.equal(calls.length, 1);
+    const childEnv = calls[0].options.env;
+    assert.equal(childEnv.CLAUDE_CONFIG_DIR, path.join(os.homedir(), ".claude"), "小写注入同样被剥，回填共享真配置目录");
+    assert.deepEqual(
+      Object.keys(childEnv).filter((key) => /^claude_config_dir$/i.test(key)),
+      ["CLAUDE_CONFIG_DIR"],
+      "只剩回填的规范键，大小写变体不残留",
+    );
+    assert.equal(childEnv.HOME, "/keep", "无关键原样保留");
     assert.equal(childEnv[WAKE_DEPTH_ENV], "1");
   } finally {
     runner.close();
