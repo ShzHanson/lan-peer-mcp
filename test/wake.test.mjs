@@ -16,6 +16,8 @@ import { createChatStore } from "../lib/chat-store.mjs";
 import { loadIdentity } from "../lib/identity.mjs";
 import { createWgRuntime } from "../lib/wg-runtime.mjs";
 import {
+  createWakeRunner,
+  readWakeSpecFile,
   WAKE_CLI_ENV,
   WAKE_CWD_ENV,
   WAKE_DEPTH_ENV,
@@ -385,5 +387,74 @@ test("⑩ wg_status 的 wake 视图只有布尔与计数：不出现任何路径
   } finally {
     await a.close();
     await b.close();
+  }
+});
+
+test("⑪ 文件式配置：wake.json 存在即启用，改文件热生效（不需要重启客户端）", async () => {
+  const dir = tempDir("wakefile");
+  const file = path.join(dir, "wake.json");
+  const runner = createWakeRunner({ spec: null, configFile: file, configReloadMs: 0, log: () => {} });
+  try {
+    assert.equal(runner.isEnabled(), false, "没有文件就是关着");
+    fs.writeFileSync(file, JSON.stringify({ channel: "cli", cli: "/fake/zcode.cjs", cwd: "/fake/ws" }), "utf8");
+    assert.equal(runner.isEnabled(), true, "写上文件就当拍启用");
+    assert.equal(runner.stats().channel, "cli");
+    // mtime 的粒度足够粗：两次写之间留一点，才验证得了"改文件"这件事本身。
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fs.writeFileSync(file, JSON.stringify({ channel: "appserver", cli: "/fake/zcode.cjs", cwd: "/fake/ws", mode: "yolo" }), "utf8");
+    assert.equal(runner.stats().channel, "appserver", "改文件后通道热切换");
+    fs.writeFileSync(file, "{ 这不是 JSON", "utf8");
+    assert.equal(runner.isEnabled(), true, "坏文件保持现状，不把唤醒关掉");
+    assert.equal(runner.stats().channel, "appserver");
+  } finally {
+    runner.close();
+    removeDir(dir);
+  }
+
+  fs.mkdirSync(dir, { recursive: true }); // finally 里刚删过，给后半段重新建
+  assert.equal(readWakeSpecFile(path.join(dir, "missing.json")), null);
+  const good = path.join(dir, "good.json");
+  fs.writeFileSync(good, JSON.stringify({ cli: "/x/zcode.cjs", cwd: "/ws", channel: "nonsense", mode: "YOLO", timeoutMs: 1234, model: "p/m", reasoning: "high" }), "utf8");
+  const spec = readWakeSpecFile(good);
+  assert.equal(spec.channel, "cli", "未知通道退回默认");
+  assert.equal(spec.mode, "yolo", "模式大小写归一");
+  assert.equal(spec.timeoutMs, 1234);
+  assert.deepEqual(spec.model, { providerId: "p", modelId: "m", options: { reasoningLevel: "high" } });
+  assert.equal(readWakeSpecFile(good, { LAN_PEER_MCP_WAKE_DEPTH: "1" }), null, "唤醒子进程里一律不认文件");
+  removeDir(dir);
+});
+
+test("⑫ 可选模型白名单（M10）：能选 provider 也能选模型，白名单外一律拒绝", async () => {
+  const dir = tempDir("allowlist");
+  const file = path.join(dir, "wake.json");
+  fs.writeFileSync(file, JSON.stringify({
+    channel: "appserver", cli: "/fake/zcode.cjs", cwd: "/fake/ws",
+    models: [
+      { provider: "bigmodel-api", model: "GLM-5.4", reasoning: "high" },
+      { provider: "deepseek", model: "deepseek-flash" },
+    ],
+  }), "utf8");
+  const runner = createWakeRunner({ spec: null, configFile: file, configReloadMs: 0, log: () => {} });
+  try {
+    assert.deepEqual(runner.stats().models, ["bigmodel-api/GLM-5.4", "deepseek/deepseek-flash"], "白名单只暴露 provider/model");
+    // 不指定 → 白名单第一条
+    assert.deepEqual(runner.selectionFor({ taskId: "t1" }).selection, {
+      providerId: "bigmodel-api", modelId: "GLM-5.4", options: { reasoningLevel: "high" },
+    });
+    // 指定且在白名单里 → 用指定那条
+    assert.equal(runner.selectionFor({ taskId: "t2", model: "deepseek/deepseek-flash" }).selection.providerId, "deepseek");
+    // 指定但不在白名单 → 拒绝，并给出可选清单
+    const refused = runner.selectionFor({ taskId: "t3", model: "bigmodel-api/GLM-5.3" });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "model-not-allowed");
+    assert.deepEqual(refused.allowed, ["bigmodel-api/GLM-5.4", "deepseek/deepseek-flash"]);
+    // 白名单为空时保持旧口径（不指定模型 = 用通道默认）
+    await new Promise((resolve) => setTimeout(resolve, 20)); // mtime 粒度，见 ⑪
+    fs.writeFileSync(file, JSON.stringify({ channel: "cli", cli: "/fake/zcode.cjs", cwd: "/fake/ws" }), "utf8");
+    assert.equal(runner.selectionFor({ taskId: "t4" }).selection, null);
+    assert.deepEqual(runner.stats().models, []);
+  } finally {
+    runner.close();
+    removeDir(dir);
   }
 });

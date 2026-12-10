@@ -143,6 +143,7 @@ B(需要)          leader                     A(持有)
 | **M7**（计划中，与 ZCode 侧一起做） | 本地 Web 管理面板 | 未开始 |
 | **M8**（2026-12-09） | member 侧唤醒器：任务到达 → 起子进程跑客户端 CLI → 取 `response` 自动 `wg_report` | 真链路：leader 派工后无人干预即自动复命；打断即杀子进程；唤醒出来的子进程不得再唤醒（防递归） |
 | **M9**（2026-12-09） | 唤醒通道升级为 `zcode app-server --stdio`（ZCode Protocol）：会话归 server 管，**同一条任务流续用同一会话**，逐事件等回合结束 | 已完成：两个通道可选且默认仍是 `cli`；协议客户端零依赖；打断发 `session/stop`；真联调两轮复命都落地、只建一次会话（103 条测试） |
+| **M10**（2026-12-10） | member 侧可选模型白名单：provider + 模型都能选，只有被选中的才允许被 leader 唤醒 | 白名单外 → `model-not-allowed` 且不建任务；白名单内 → `session/send` 的 `modelSelection` 与所选一致；不配时行为与 M9 逐字相同 |
 
 ### 6.1 M7 本地 Web 面板（用户 2026-11-30 定：等当前问题修完后与 ZCode 一起做，细节再谈）
 
@@ -213,6 +214,55 @@ B(需要)          leader                     A(持有)
 **实测（`scripts/m9-appserver-e2e.mjs`，2026-12-09）**：两轮任务 `session/create` 只发生 1 次，第二轮在同一 sessionId 里答出第一轮埋的数字（9s + 2s）；服务端会在 `session/create` 期间发**反向请求**（`session/requestRuntimePreferences`）—— 不回就 15 秒超时 `-32022`，客户端必须会答。
 
 **权限口径（实测后定案）**：会话模式用 `LAN_PEER_MCP_WAKE_MODE` 控制（`plan|build|edit|yolo|guarded|auto`，实测 `session/setMode` 收 `{sessionId, mode}` 且 `session/read` 回读一致）。`yolo` 下**不产生权限询问**，与 cli 通道的 `--prompt` 默认 yolo 对齐 —— 这是给无人看管唤醒的推荐口径。不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `{decision:"deny"}`（唤醒客户端不替模型批权限），需要工具的任务会被模型看到「被拒」。**界面可见性没有变化**：会话仍写同一个库，桌面端仍只在启动时读，重启后才出现 —— M9 换来的是「同一会话多轮」，不是「界面实时出现」。
+
+---
+
+### 6.3.1 M9.1 配置改成文件 + 热加载（2026-12-10，实测逼出来的）
+
+**发现**：ZCode **不把** `mcp.servers[...].env` 传给子进程 —— 进程 18:56 起（晚于配置改动）仍按默认值运行，唤醒一次没触发（无 app-server 子进程、无 wake-child 目录、库中无新会话）。所以"配置写在客户端里"这条路对它不成立，而且它每改一次都要重启客户端。
+
+**改法**：成员自己读 `<stateDir>/wake.json`（`LAN_PEER_MCP_WAKE_FILE` 可改路径），env 仍是可选来源；**文件优先**，并按 mtime **热加载**（默认 1s 节流），心跳每次都会顺手判一次 —— 改配置不必重启客户端。文件坏了/读不到就保持现状，不把唤醒关掉。形状：
+
+```json
+{ "channel": "appserver", "cli": "<ZCode>/resources/glm/zcode.cjs", "cwd": "D:\\DS-Harness\\lan-peer-mcp",
+  "mode": "yolo", "model": "bigmodel-api/GLM-5.4", "reasoning": "high",
+  "providerConfig": "%USERPROFILE%\\.zcode\\v2\\provider_config.json", "timeoutMs": 600000 }
+```
+
+**踩到的坑（已修）**：`spec.env` 里带着给子进程的 `WAKE_DEPTH=1`，热加载若拿它做递归判断，会把自己锁死成"永远读不到新配置"。
+
+### 6.4 M10 可选模型白名单（2026-12-10 定案）
+
+**需求（用户原话）**：member 侧要有一个「可选模型列表」，**不仅能选 provider，也能选模型**；只有被选中的模型才允许被 leader 唤醒使用。
+
+**数据口径**
+
+- 成员侧配置 `LAN_PEER_MCP_WAKE_MODELS`：逗号分隔的 `provider/model`，可带 `@reasoning`，例如 `bigmodel-api/GLM-5.4@high,bigmodel-api/GLM-5.3-Flash,deepseek/deepseek-flash@high`。**第一条是默认**（leader 不指定时用它）。
+- 兼容：只配了旧的 `LAN_PEER_MCP_WAKE_MODEL` + `LAN_PEER_MCP_WAKE_REASONING` 时，白名单就是那一条；两个都不配 = 唤醒关闭（与 M8 相同）。
+- 任务记录新增 `model`（规范化成 `provider/model`，可空）。
+- leader 派工新增可选参数：`wg_spawn(peerId, title, instruction, model?)`。
+
+**执行与拒绝（三道闸，缺一不可）**
+
+1. **成员广播**：心跳里带上本机白名单（只有 `provider/model` 字符串，无路径无密钥）；leader 存到成员条目上，`wg_status.workGroup.members[].wakeModels` 可见 —— leader 于是**知道能点什么**。
+2. **leader 预检**：`wg_spawn` 的 `model` 不在该成员已广播的白名单里 → 立刻 `{ok:false, code:"model-not-allowed", allowed:[...]}`，**不建任务**（绝不建一个注定跑不了的任务）。
+3. **成员复核**（纵深防御）：唤醒时若任务指定的模型不在本机白名单 → 不唤醒、不落复命、日志记一行（`model-not-allowed`），任务留在 `assigned` 等 agent 自己取。
+
+**取值与默认**：唤醒时 `model = task.model ?? 白名单第一条`；`@reasoning` 折成 `options.reasoningLevel` 传给 `session/send` 的 `modelSelection`（cli 通道则无可选模型，忽略该字段并在 `wg_status.wake` 里如实标出 `supportsModel:false`）。
+
+**可见性**：成员自己的 `wg_status.wake.models` 列出白名单（`provider/model`）；leader 侧看成员条目的 `wakeModels`。**两边都只有 id，不出现路径、密钥、正文。**
+
+**验收**
+- 白名单外的模型：leader 侧 `model-not-allowed` + `allowed` 列表；任务一条都不建。
+- 白名单内：`session/send` 的 `modelSelection` 与该条一致（用例钉住帧内容）。
+- 不配白名单时行为与 M9 逐字相同。
+
+**落地（2026-12-10，核心已实现）**
+- `wake.json` 的 `models: [{provider, model, reasoning?}]` 与 env `LAN_PEER_MCP_WAKE_MODELS` 同义，第一条为默认；只配旧的 `model`/`reasoning` 时白名单即那一条。
+- 任务记录多出 `model`（`provider/model`，放在字段表末尾，旧顺序不变；读盘时保留）；`wg_spawn` 多出可选参数 `model`。
+- 成员侧复核：`selectionFor(task)` 不在白名单 → **不唤醒**，并把拒绝以复命正文说出去：`model-not-allowed：本机不接受 X。可选模型：A, B。任务未执行。`（不让 leader 以为它在干活）。
+- `wg_status.wake.models` 只给 `provider/model` 字符串。
+- **尚未做**：成员在心跳里广播白名单、leader 侧 `wg_spawn` 预检（现在是"送达后由成员拒绝并复命"）。
 
 ---
 

@@ -50,6 +50,8 @@ test("tasks.json: one record per task, 0600, exactly the M3 field list", () => {
       "interruptReason",
       // M5 wg_stage_close folds finished work into history by flagging it, never by deleting.
       "archived",
+      // M10：leader 可以指定模型（provider/model），成员按自己的白名单复核 —— 契约里多出这一列。
+      "model",
     ]);
     assert.equal(task.status, "assigned");
     assert.equal(task.attemptSeq, 1);

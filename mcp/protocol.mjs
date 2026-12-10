@@ -16,6 +16,7 @@ import { RESOURCE_ID_PATTERN, ResourceStoreError } from "../lib/resource-store.m
 import {
   TASK_ID_PATTERN,
   TASK_INSTRUCTION_MAX_CHARS,
+  TASK_MODEL_MAX_CHARS,
   TASK_REPORT_MAX_CHARS,
   TASK_TITLE_MAX_CHARS,
   TaskStoreError,
@@ -24,7 +25,7 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.0.4-alpha";
+export const SERVER_VERSION = "0.0.6-alpha";
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({
@@ -237,6 +238,12 @@ export const TOOLS = Object.freeze([
           type: "string",
           pattern: "^[0-9a-zA-Z._:-]{4,128}$",
           description: "Optional caller-chosen task id; reusing one is the same task, not a second one.",
+        },
+        model: {
+          type: "string",
+          maxLength: TASK_MODEL_MAX_CHARS,
+          description:
+            "M10: which model may run this task, as \"provider/model\" (optional \"@reasoning\" suffix). The member only wakes models on its own allowlist; anything else comes back as model-not-allowed in the report.",
         },
       },
       required: ["peerId", "title", "instruction"],
@@ -822,9 +829,16 @@ async function toolSpawn(input, ctx) {
       throw new InvalidParamsError("wg_spawn 'taskId' must be 4-128 characters of [0-9a-zA-Z._:-]");
     }
   }
+  let model = null;
+  if (input.model !== undefined) {
+    if (typeof input.model !== "string" || input.model.trim() === "" || input.model.length > TASK_MODEL_MAX_CHARS) {
+      throw new InvalidParamsError(`wg_spawn 'model' must be a non-empty \"provider/model\" string of at most ${TASK_MODEL_MAX_CHARS} characters`);
+    }
+    model = input.model.trim();
+  }
   let out;
   try {
-    out = await ctx.tasks.spawn({ peerId, title, instruction, taskId: input.taskId });
+    out = await ctx.tasks.spawn({ peerId, title, instruction, taskId: input.taskId, model });
   } catch (err) {
     throw callerFault(err);
   }
