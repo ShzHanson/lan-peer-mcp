@@ -1,6 +1,6 @@
 # lan-peer-mcp · 交接文档
 
-> 状态：**M0–M9 完成 · 已开源 · 本机双面接入已验通**（2026-12-09）· 零依赖 · `node --test` **103 条（102 pass / 1 skipped：Windows 无 POSIX 权限位）**
+> 状态：**M0–M10 完成 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **106 条（105 pass / 1 skipped：Windows 无 POSIX 权限位）**
 > 版本 `0.0.4-alpha`（M8 唤醒器 + M9 app-server 通道）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
@@ -110,6 +110,15 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **护栏**：与 M8 同口径（串行、每 `taskId` 一次、打断/超时发 `session/stop`、`WAKE_DEPTH=1` 防递归、子进程身份隔离）；`close()` 连 app-server 子进程一起关（用例 ⑫ 钉住）。
 - **权限口径（实测定案）**：`LAN_PEER_MCP_WAKE_MODE=yolo` 时用 `session/setMode {sessionId, mode}` 把会话设成全放开，**不产生权限询问**（与 cli 通道的 `--prompt` 默认 yolo 一致；`session/read` 回读确认）。不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `deny`（唤醒客户端不替模型批权限），需要工具的任务会被模型看到「被拒」。
 - **界面可见性没变**：会话仍写同一个库、桌面端仍只在启动时读，**重启后才出现**。M9 换来的是「同一会话多轮」，不是「界面实时出现」。
+
+### M10 · 可选模型白名单 + 文件式唤醒配置（2026-12-10）
+
+- **白名单**：`<stateDir>/wake.json` 的 `models: [{provider, model, reasoning?}]`（第一条为默认），或 env `LAN_PEER_MCP_WAKE_MODELS`。任务记录多出 `model`（`provider/model`，字段表末尾），`wg_spawn` 多出可选参数 `model`。
+- **白名单外不唤醒**：成员 `selectionFor(task)` 拒绝，并把拒绝写进复命正文（不让 leader 以为它在干活）。
+- **配置改文件、热加载**：ZCode **不把** `mcp.servers[].env` 传给子进程（实测），所以配置改为 `wake.json` + mtime 热加载（1s 节流），改配置不必重启客户端；文件坏了保持现状。
+- **真机验收**（2026-12-10）：`wg_spawn(model:"bigmodel-api/GLM-5.4")` → `reported`「收到」；`wg_spawn(model:"bigmodel-api/GLM-9")` → 复命 `model-not-allowed：… 可选模型：bigmodel-api/GLM-5.4, bigmodel-api/GLM-5.3, deepseek/deepseek-flash。任务未执行。`（未消耗模型调用）。
+- **修掉的坑**：app-server 死掉后仍复用死 client → 后续任务瞬间失败（现在传输失败即丢会话重建）。
+- **已知未做**：成员心跳广播白名单 + leader 侧预检；传输层失败允许重试一次。
 
 ## DoD 对照（PLAN §8）
 
