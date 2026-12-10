@@ -148,13 +148,13 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **裁定**：成员关闭唤醒后 leader 保留最后广播列表（不清空，第三道闸兜底）。
 - 实现由子代理完成（lib/workgroup.mjs / mcp/peer-server.mjs / lib/wg-runtime.mjs / test/wake-models.test.mjs），leader 验收。改动在 `0.0.8-alpha`。
 
-### 接手续做（2026-12-10 交接点）
+### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.0.8-alpha` 已在本机两侧运行（ZCode 7788 与 DSH 7789 重启后均已加载 0.0.8）。**组 `3debd229` 的 leader 已由 DSH 移交给 `0c5cb7a4`（ZCode 侧，2026-12-10 13:0xZ，`wg_transfer_leader`）**：完整账本 10 条任务随移交落地，DSH（`3c11014a`）降为成员、当前离线。**M10 真机验收已通过（2026-12-10）**：`node scripts/m10-acceptance-e2e.mjs`——S1 默认 flash 任务 8 秒复命「收到」（事故路径反转成功）、S2 leader 预检拒白名单外模型且不建任务、S3 指定 GLM-5.4 六秒复命（失败后恢复力）、S1/S3 共用一条会话（`session/create` 仅 1 次）。验收脚本可重复跑（真实模型调用，会花钱）。
-- **未 push**：`ae777b1` / `daf41f9` / `d8657a9`（M10 验收脚本、M11 wg_invite_code、文档）因 github.com 连接失败滞留本地（2026-12-10 21:5x），网络恢复后 `git push origin main` 即可。
-- **唤醒配置唯一入口**：`C:\Users\user\.lan-peer-mcp\wake.json`（热加载，改完 ≤5 秒生效，不必重启 ZCode）。字段：`channel` / `cli` / `cwd` / `node` / `mode` / `providerConfig` / `timeoutMs` / `models[]`（第一条为默认）/ 兼容旧字段 `model`+`reasoning`。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 117 条 / 116 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
-- **下一件该做的事**：M11 接入 Claude Code——计划已与用户对齐（P0 探针 → 冻结 PLAN §6.6 → P1 单发唤醒 → P2 会话连续 → P3 模型映射 → P4 文档验收，编码全部走子代理，P1–P3 因同动 wake-runner.mjs 必须串行）；M7 编号仍保留给 Web 面板（PLAN §6.1，细节另议）。小坑候选：attemptSeq 推进后让到顶任务复活。
+- **现状**：`0.0.12-alpha`（M11 全部完成：`wg_invite_code`、Claude Desktop 入组、claude 唤醒通道端到端闭环——离线派工 → 心跳拉取 → 自动唤起 headless claude → 复命「收到」）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **下一件该做的事**：把 claude 唤醒通道改成「新会话用 `claude --bg` 起，完成后 `claude stop`，之后的任务用 `-p --resume` 接同一条会话」。动机与实测依据见 `PLAN.md` §6.6「Desktop 列表可见性」：`-p` 会话不进 Desktop 列表，`--bg` 会话停止后 Desktop 自动弹导入提示（已用户确认），导入后 `-p --resume` 续聊 Desktop 跟随。步骤：① 子代理探针实测 `--bg` 细节（启动输出解析、`--name`、`agents --json` 各阶段与失败态、轮询耗时、transcript 定位与结果提取、运行中 stop、并发、残留进程）；② 设计写进 PLAN §6.6；③ 实现补用例；④ 部署 + 真机验收（探针的测试会话放临时目录，跑完 stop + `claude rm` 清理，否则给用户弹导入提示）。小坑候选：attemptSeq 推进后让到顶任务复活。
+- **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
+- **未 push**：github 当晚反复连不上，本地可能滞留个别文档提交，以 `git status -sb` 的 ahead 数为准；网络恢复后 `git push origin main`。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 132 条 / 131 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
