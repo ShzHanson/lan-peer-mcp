@@ -25,7 +25,7 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.0.8-alpha";
+export const SERVER_VERSION = "0.0.9-alpha";
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({
@@ -183,6 +183,12 @@ export const TOOLS = Object.freeze([
       required: ["peerId"],
       additionalProperties: false,
     },
+  }),
+  Object.freeze({
+    name: "wg_invite_code",
+    description:
+      "Leader side, no arguments. Hand out a fresh one-shot 6-digit pairing code (10 minute TTL) for the CURRENT work group, so a brand-new unpaired machine can still get in after creation: it runs wg_join({ code, endpoint }) with this leader's endpoint, shows up as pending, and becomes active after wg_approve — the same flow as the code wg_create returned at group creation. Only one code lives at a time: issuing a new one retires the previous code, and a code is burned by the first successful redeem. Leader-only: run wg_create on this machine first.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   }),
   Object.freeze({
     name: "wg_approve",
@@ -683,6 +689,23 @@ async function toolInvite(input, ctx) {
   });
 }
 
+// M11 (PLAN §6.6)：建组之后新成员的入口 —— wg_create 的码一次性且早已烧掉，wg_invite 又只能
+// 邀已配对的对端；这里对当前组重发一枚一次性码（覆盖旧码），新成员照旧 wg_join → pending → approve。
+function toolInviteCode(input, ctx) {
+  requireWorkGroupRuntime(ctx);
+  const state = ctx.workGroup.raw();
+  if (!state || state.role !== "leader") {
+    throw new InvalidParamsError("wg_invite_code is leader-only; run wg_create on this machine first");
+  }
+  const pairCode = ctx.pairCodeStore.issue();
+  ctx.log?.(`wg_invite_code workGroupId=${state.workGroupId} (pairing code issued, expires ${pairCode.expiresAt})`);
+  return textResult({
+    ok: true,
+    workGroup: ctx.workGroup.status(),
+    pairCode: { code: pairCode.code, expiresAt: pairCode.expiresAt },
+  });
+}
+
 function toolApprove(input, ctx) {
   requireWorkGroupRuntime(ctx);
   const peerId = input.peerId;
@@ -985,6 +1008,9 @@ export function callTool(name, args, ctx) {
       return transportGate(ctx) ?? toolCreate(input, ctx);
     case "wg_invite":
       return transportGate(ctx) ?? toolInvite(input, ctx);
+    // 同属「让别人来」：码只能在监听口上被 redeem，端口不在手里就发一枚废码。
+    case "wg_invite_code":
+      return transportGate(ctx) ?? toolInviteCode(input, ctx);
     case "wg_approve":
       return toolApprove(input, ctx);
     case "wg_join": {

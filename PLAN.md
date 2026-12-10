@@ -286,6 +286,18 @@ B(需要)          leader                     A(持有)
 
 **验收（用例钉住）**：终局失败复命 + 脱敏（appserver ⑭）；重试到上限后放弃并复命、`attempted` 不记没开跑的（⑮）；打断后下一条任务落全新会话、旧会话有 stop（⑯）；热加载后隔离仍在（wake ⑬）。
 
+### 6.6 M11 接入 Claude（2026-12-10 安排，软件先行）
+
+**目标**：让 Claude 家族客户端成为 lan-peer-mcp 的一等公民。用户 2026-12-10 定口径：**先适配 Claude Desktop 软件**（已装 app-6.28899.2），CLI（Claude Code）后续再探（P0 探针待 CLI 可用）。
+
+**分层接入**
+
+1. **MCP host（零代码）**：Claude Desktop 的 MCP 配置在 `%APPDATA%\Claude\claude_desktop_config.json`，**会透传 env**（比 ZCode 规矩）。已注册（2026-12-10）：`node C:/tools/lan-peer-mcp/mcp/server.mjs` + `env.LAN_PEER_MCP_STATE_DIR=C:/Users/user/.lan-peer-mcp-claude`——独立身份目录，避免与既有实例（`~/.lan-peer-mcp` 的 0c5cb7a4）撞 instanceId。生效需**完全重启** Claude Desktop。
+2. **入组（小代码，本节定稿）**：现有协议**只在建组时发一次配对码**（`wg_create` → `pairCodeStore.issue()`，一次性、10 分钟 TTL），`wg_invite` 只能邀请已配对对端——**已存在的组无法接纳全新未配对成员**。补一个 leader 工具 **`wg_join` 的前置：`wg_invite_code`**：仅 leader 可用、组内才可用，对当前组重新 `pairCodeStore.issue()`（覆盖旧码），返回 `{ok, pairCode:{code, expiresAt}}`；新成员照旧 `wg_join(code, endpoint)` → pending → `wg_approve`。工具总数 20 → 21（既有计数断言随之更新，属刻意扩展）。
+3. **唤醒（软件 = 不做）**：Claude Desktop 无无头 CLI → 沿用"排队 + 通知"的既有口径（与 HANDOVER 已知边界 7 同款）。CLI 探针（`-p --output-format json` 的 result 字段、`--resume` 连续性、`--model`、进程形态）待 CLI 可用后按 M9 模式实测，实测前不冻结任何设计。
+
+**验收口径**：Claude Desktop 完全重启后工具表出现 wg_*；以其身份 `wg_join` 进组 `3debd229`（leader = 0c5cb7a4）并被批准；leader 派一条任务 → Claude Desktop 侧收到（排队+通知口径，无自动唤醒）；`wg_invite_code` 用例：leader 发码 → 新节点入组成功；非 leader 拒绝；码一次性。
+
 ---
 
 ## 7. 风险与未决

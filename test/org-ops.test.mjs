@@ -4,6 +4,9 @@
 // ③ 离线成员在解散时记 delivered:false 但解散成功；
 // ④ 移交成功 → 新 leader 是 leader、旧 leader 降为 member、任务与资源随之一并过去；
 // ⑤ 移交失败（对端不可达）→ 原状不变；⑥ 三个工具的角色错用被拒；⑦ 响应里不出现绝对路径。
+// M11（PLAN §6.6）追加 wg_invite_code 的验收：⑧ leader 对既有组发码 → 全新未配对节点照旧
+// wg_join 进 pending、approve 后 active；⑨ 非 leader / 无组节点被拒（口径同 wg_invite）；
+// ⑩ 码一次性：同一枚码第二次 join 被 redeem 拒绝；⑪ 发新码作废旧码。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -443,6 +446,139 @@ test("⑦ 三个新工具的响应里不出现绝对路径、也不出现 stateD
   } finally {
     await other.close();
     await heir.close();
+    await leader.close();
+  }
+});
+
+test("⑧ wg_invite_code：leader 对既有组发码，全新未配对节点 wg_join 进 pending，approve 后 active", async () => {
+  const leader = await startNode({ label: "code-leader" });
+  const first = await startNode({ label: "code-first" });
+  const fresh = await startNode({ label: "code-fresh" });
+  try {
+    const created = await group(leader, [first], "M11 发码");
+    const workGroupId = created.workGroup.workGroupId;
+
+    const raw = await toolRaw(leader, "wg_invite_code");
+    assert.equal(raw.isError, false);
+    assert.deepEqual(Object.keys(raw.payload).sort(), ["ok", "pairCode", "workGroup"], "same shape as wg_create");
+    assert.equal(raw.payload.ok, true);
+    assert.equal(raw.payload.workGroup.workGroupId, workGroupId);
+    const { code, expiresAt } = raw.payload.pairCode;
+    assert.match(code, /^[0-9]{6}$/);
+    const ttlMs = new Date(expiresAt).getTime() - Date.now();
+    assert.ok(ttlMs > 9 * 60_000 && ttlMs <= 11 * 60_000, "the code expires in about 10 minutes, got " + ttlMs);
+    for (const pattern of NO_PATH) {
+      assert.equal(pattern.test(raw.text), false, "path pattern " + pattern + " leaked: " + raw.text);
+    }
+    assert.equal(raw.text.includes(leader.stateDir), false, "stateDir leaked into the invite code response");
+    assert.equal(raw.text.includes("\\"), false, "no backslash path in the invite code response");
+
+    // 全新（从未配对）的第三个节点拿着这枚码走既有 wg_join 流程
+    const joined = await tool(fresh, "wg_join", { code, endpoint: leader.url });
+    assert.equal(joined.ok, true, "the unpaired node paired and joined with the reissued code");
+    assert.equal(joined.leader.peerId, leader.identity.instanceId);
+
+    const seen = await tool(leader, "wg_status");
+    const row = seen.workGroup.members.find((entry) => entry.peerId === fresh.identity.instanceId);
+    assert.equal(row.status, "pending", "a heartbeat does not approve anybody");
+
+    const approved = await tool(leader, "wg_approve", { peerId: fresh.identity.instanceId });
+    assert.equal(approved.ok, true);
+    assert.equal(approved.member.peerId, fresh.identity.instanceId);
+    const after = await tool(leader, "wg_status");
+    const approvedRow = after.workGroup.members.find((entry) => entry.peerId === fresh.identity.instanceId);
+    assert.equal(approvedRow.status, "active");
+  } finally {
+    await fresh.close();
+    await first.close();
+    await leader.close();
+  }
+});
+
+test("⑨ wg_invite_code 是 leader-only：成员与无组节点都被拒（口径同 wg_invite）", async () => {
+  const leader = await startNode({ label: "code-role-leader" });
+  const member = await startNode({ label: "code-role-member" });
+  const outsider = await startNode({ label: "code-role-outsider" });
+  try {
+    await group(leader, [member], "M11 角色");
+    await assert.rejects(
+      Promise.resolve().then(() => callTool("wg_invite_code", {}, member.ctx)),
+      /wg_invite_code is leader-only/,
+    );
+    await assert.rejects(
+      Promise.resolve().then(() => callTool("wg_invite_code", {}, outsider.ctx)),
+      /wg_invite_code is leader-only/,
+    );
+    // 口径对照：wg_invite 对同一个成员说同样性质的话（leader-only 一族）
+    await assert.rejects(
+      Promise.resolve().then(() =>
+        callTool("wg_invite", { peerId: leader.identity.instanceId }, member.ctx),
+      ),
+      /wg_invite is leader-only/,
+    );
+    // leader 自己照常可发（兜住「上面的拒绝不是把工具弄坏了」）
+    const issued = await tool(leader, "wg_invite_code");
+    assert.equal(issued.ok, true);
+    assert.match(issued.pairCode.code, /^[0-9]{6}$/);
+  } finally {
+    await outsider.close();
+    await member.close();
+    await leader.close();
+  }
+});
+
+test("⑩ 码一次性：同一枚码第二次 wg_join 被 redeem 拒绝（invalid-code）", async () => {
+  const leader = await startNode({ label: "once-leader" });
+  const first = await startNode({ label: "once-first" });
+  const second = await startNode({ label: "once-second" });
+  try {
+    await group(leader, [], "M11 一次性");
+    const issued = await tool(leader, "wg_invite_code");
+    const { code } = issued.pairCode;
+
+    const joined = await tool(first, "wg_join", { code, endpoint: leader.url });
+    assert.equal(joined.ok, true, "the first redeem burns the code");
+
+    const replay = await toolRaw(second, "wg_join", { code, endpoint: leader.url });
+    assert.equal(replay.isError, true);
+    assert.equal(replay.payload.ok, false);
+    assert.equal(replay.payload.code, "invalid-code", "the burned code no longer redeems");
+
+    // 第一位不受波折影响：仍在 pending 等人批；第二位从未进过成员表
+    const seen = await tool(leader, "wg_status");
+    const row = seen.workGroup.members.find((entry) => entry.peerId === first.identity.instanceId);
+    assert.equal(row.status, "pending");
+    assert.equal(seen.workGroup.members.some((entry) => entry.peerId === second.identity.instanceId), false);
+  } finally {
+    await second.close();
+    await first.close();
+    await leader.close();
+  }
+});
+
+test("⑪ 发新码作废旧码：issue 两次，旧码 join 失败、新码成功", async () => {
+  const leader = await startNode({ label: "retire-leader" });
+  const stale = await startNode({ label: "retire-stale" });
+  const fresh = await startNode({ label: "retire-fresh" });
+  try {
+    await group(leader, [], "M11 作废");
+    const first = await tool(leader, "wg_invite_code");
+    const second = await tool(leader, "wg_invite_code");
+    assert.notEqual(first.pairCode.code, second.pairCode.code, "a fresh mint hands out a new code");
+
+    const retired = await toolRaw(stale, "wg_join", { code: first.pairCode.code, endpoint: leader.url });
+    assert.equal(retired.isError, true);
+    assert.equal(retired.payload.ok, false);
+    assert.equal(retired.payload.code, "invalid-code", "the retired code no longer redeems");
+
+    const joined = await tool(fresh, "wg_join", { code: second.pairCode.code, endpoint: leader.url });
+    assert.equal(joined.ok, true, "the newest code is the only live one");
+    const seen = await tool(leader, "wg_status");
+    assert.equal(seen.workGroup.members.some((entry) => entry.peerId === fresh.identity.instanceId), true);
+    assert.equal(seen.workGroup.members.some((entry) => entry.peerId === stale.identity.instanceId), false);
+  } finally {
+    await fresh.close();
+    await stale.close();
     await leader.close();
   }
 });

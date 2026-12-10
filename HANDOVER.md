@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M10 全部完成（含 M10.1 失败口径修正 + M10 收尾：白名单广播/预检）· 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **117 条（116 pass / 1 skipped：Windows 无 POSIX 权限位）**
-> 版本 `0.0.8-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置 + M10.1 唤醒失败口径修正 + M10 闸①②）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M10 全部完成（含 M10.1 失败口径修正 + M10 收尾）· M11 接入 Claude 进行中 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **121 条（120 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **21 个**（M11 起新增 `wg_invite_code`）
+> 版本 `0.0.9-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 白名单/文件式配置/失败口径修正 + M11 wg_invite_code）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -139,7 +139,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
   - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
 - **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
-- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。下一里程碑：**M11 接入 Claude Code**（计划已安排，见与用户的讨论；M7 编号仍保留给 Web 面板）。
+- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。当前里程碑：**M11 接入 Claude**（PLAN §6.6）——Claude Desktop 已注册 MCP（独立 stateDir ~/.lan-peer-mcp-claude）；`wg_invite_code` 已落地（工具 21 个，解决「既有组无法接纳全新成员」）；**待用户完全重启 Claude Desktop** 后走入组流程（我发码 → Claude 侧 wg_join → 我批准）。CLI（Claude Code）探针待 CLI 可用。M7 编号仍保留给 Web 面板。
 
 ### M10 收尾 · 白名单三道闸补全（2026-12-10，子代理实现）
 
@@ -172,7 +172,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
 - 安装副本自测：`version=0.0.2-alpha`、`transport.listening=true`、20 个工具齐全。
 - **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。
-- **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、20 个 `wg_*` 出现在工具表。
+- **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、21 个 `wg_*` 出现在工具表（M11 起）。
 
 ## 多实例与多组（实测结论）
 

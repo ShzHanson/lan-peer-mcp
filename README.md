@@ -30,13 +30,14 @@
 
 请求体上限 M6 从 64 KiB 放宽到 **256 KiB**：一次移交要在信封里装下整本任务账本与资源编目。它仍对所有路由生效（含 `/v1/pair`）。
 
-## 工具面（M6，20 个）
+## 工具面（M6，20 个 + M11 wg_invite_code，共 21 个）
 
 | 工具 | 侧 | 作用 |
 |---|---|---|
 | `wg_status` | 共有 | 本机身份、监听面、工作组视图（member 侧还有 `lastStage`；解散后还有 `lastDisbanded`） |
 | `wg_chat` | 共有 | 本机聊天日志 |
-| `wg_create` / `wg_invite` / `wg_approve` | leader | 建组 + 一次性配对码 / 邀请 / 人工审批 |
+| `wg_create` / `wg_invite` / `wg_approve` | leader | 建组 + 一次性配对码 / 邀请（已配对对端） / 人工审批 |
+| `wg_invite_code` | leader | 对当前组**重新发一枚**一次性配对码（10 分钟 TTL），让全新未配对成员也能入组（M11） |
 | `wg_spawn` / `wg_interrupt` / `wg_correct` | leader | 派工 / 打断 / 改指令（离线只排队，不判失败） |
 | `wg_summary` | leader | **给真人的进度清单**：确定性文本 + 结构化 `stats`，不调模型、不读时钟、不联网 |
 | `wg_stage_close` | leader | **阶段收尾**：写快照、把 reported/done 归入历史（`archived:true`）、广播给在线成员 |

@@ -82,9 +82,10 @@ test("buildInitializeResult echoes the requested version, else defaults", () => 
   assert.equal(buildInitializeResult(42).protocolVersion, DEFAULT_PROTOCOL_VERSION);
 });
 
-// 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），断言仍是
-// **精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
-test("TOOLS is the exact M6 tool table: twenty named tools with object inputSchema", () => {
+// 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），M11 又加了
+// wg_invite_code（PLAN §6.6，对既有组重发一次性配对码），断言仍是**精确相等**，只是列表随里程碑
+// 增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
+test("TOOLS is the exact tool table: twenty-one named tools with object inputSchema", () => {
   assert.ok(Array.isArray(TOOLS));
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
@@ -93,6 +94,7 @@ test("TOOLS is the exact M6 tool table: twenty named tools with object inputSche
       "wg_chat",
       "wg_create",
       "wg_invite",
+      "wg_invite_code",
       "wg_approve",
       "wg_join",
       "wg_spawn",
@@ -182,6 +184,7 @@ test("handleMessage: initialize / ping / tools/list", () => {
     "wg_chat",
     "wg_create",
     "wg_invite",
+    "wg_invite_code",
     "wg_approve",
     "wg_join",
     "wg_spawn",
