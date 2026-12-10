@@ -345,7 +345,9 @@ export function createPeerServer({
     if (state.workGroupId !== body.workGroupId) {
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
-    const member = workGroupStore.touch(auth.peerId, { runId: body.runId });
+    // M10 闸 ①：心跳体可带 wakeModels（成员本机白名单，provider/model 字符串数组）——校验
+    // 与清洗在 workGroupStore.touch 里做；字段缺席（旧客户端口径）时成员表保持现状。
+    const member = workGroupStore.touch(auth.peerId, { runId: body.runId, wakeModels: body.wakeModels });
     if (!member) return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     // 心跳即"上线"：重启后的第一次心跳就把离线期间排队的任务补发（PLAN §3.2 第 3 条）。
     return send(

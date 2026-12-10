@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M10 完成 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **110 条（109 pass / 1 skipped：Windows 无 POSIX 权限位）**
-> 版本 `0.0.7-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置 + M10.1 唤醒失败口径修正）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M10 全部完成（含 M10.1 失败口径修正 + M10 收尾：白名单广播/预检）· 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **117 条（116 pass / 1 skipped：Windows 无 POSIX 权限位）**
+> 版本 `0.0.8-alpha`（M8 唤醒器 + M9 app-server 通道 + M10 模型白名单/文件式配置 + M10.1 唤醒失败口径修正 + M10 闸①②）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -128,7 +128,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   1. ~~in-flight 泄漏~~ → **M10.1 已修，且诊断修正**：真机复盘（`tasks.json` 时序）证明 in-flight 闸门并不泄漏（11:38 的任务在两次卡死之间正常唤醒）；真正机制是「失败沉默 + 一次失败永久作废 + 异常收尾留半个会话」，见 M10.1。
   2. ~~一条任务建两个会话的窗口~~ → **M10.1 已修**（根因是异常收尾后旧会话还活着；现在打断/超时同步让位 + stop + 关进程，下一条任务必落全新会话）。
   3. ~~失败不重试~~ → **M10.1 已修**（起跑前失败重试至 `WAKE_ATTEMPT_LIMIT=3` 后放弃并复命；回合开跑后的失败仍一次终局）。
-  4. 成员心跳广播白名单 + leader 侧预检（现在是"送达后由成员拒绝并复命"）。
+  4. ~~成员心跳广播白名单 + leader 侧预检~~ → **已修（2026-12-10，M10 收尾）**：心跳带 `wakeModels`（仅唤醒开启时）、leader `wg_spawn` 预检拒绝不建任务；三道闸齐了，细节见 `PLAN.md` §6.4。用例 `test/wake-models.test.mjs` 7 条。
 
 ### M10.1 · 唤醒失败口径修正（2026-12-10）
 
@@ -139,14 +139,21 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
   - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
 - **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
-- **遗留下一步**：M10 缺陷清单只剩「心跳广播白名单 + leader 预检」；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。
+- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。下一里程碑：**M11 接入 Claude Code**（计划已安排，见与用户的讨论；M7 编号仍保留给 Web 面板）。
+
+### M10 收尾 · 白名单三道闸补全（2026-12-10，子代理实现）
+
+- **闸①广播**：心跳 body 在唤醒开启时带 `wakeModels`（provider/model 字符串数组）；唤醒关闭则字段缺席（=旧客户端口径，leader 跳过预检）。leader 侧 `normalizeWakeModels` 清洗（超量截 16、超长截 128、丢空/非串），随成员条目落盘，`wg_status.workGroup.members[].wakeModels` 可见，`wg_transfer_leader` 透传。
+- **闸②预检**：`wg_spawn` 显式指定 `model` 且成员已广播（含空数组）而模型不在其中 → `model-not-allowed`（TaskStoreError → -32602，带 `allowed`），**不建任务**；未指定模型或未广播过则行为与现状逐字相同。
+- **裁定**：成员关闭唤醒后 leader 保留最后广播列表（不清空，第三道闸兜底）。
+- 实现由子代理完成（lib/workgroup.mjs / mcp/peer-server.mjs / lib/wg-runtime.mjs / test/wake-models.test.mjs），leader 验收。改动在 `0.0.8-alpha`。
 
 ### 接手续做（2026-12-10 交接点）
 
-- **现状**：`0.0.7-alpha` 源码已改完、测试全绿；**安装副本仍是 0.0.6-alpha**（`C:\tools\lan-peer-mcp`），需要 `npm pack` + 重装 + 重启 ZCode/DSH 才吃到 M10.1（换版本必须重启：运行中的进程持有旧代码）。组 `3debd229` 成员 `0c5cb7a4` 在线。
+- **现状**：`0.0.8-alpha` 源码已改完（M10.1 + M10 闸①②）、测试全绿（117/116/1）；`C:\tools\lan-peer-mcp` 已装 0.0.8 安装包，但**运行中的 MCP 进程是 0.0.7 代码**（重启 ZCode 后才会吃到 0.0.8 的预检/广播；版本串同理）。组 `3debd229` 成员 `0c5cb7a4` 在线（7788）；**DSH leader 侧（7789）当前离线**，真机验收（派一条默认模型任务）待 DSH 在线后做。
 - **唤醒配置唯一入口**：`C:\Users\user\.lan-peer-mcp\wake.json`（热加载，改完 ≤5 秒生效，不必重启 ZCode）。字段：`channel` / `cli` / `cwd` / `node` / `mode` / `providerConfig` / `timeoutMs` / `models[]`（第一条为默认）/ 兼容旧字段 `model`+`reasoning`。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 110 条 / 109 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
-- **下一件该做的事**：M10 缺陷 1–3 已随 M10.1 修完（见上）；剩下的是缺陷 4（成员心跳广播白名单 + leader 预检，`PLAN.md` §6.4 已记录三道闸设计），以及 M7 本地面板（`PLAN.md` §6.1）。若要再动唤醒器，先跑 `scripts/m8-wake-e2e.mjs` / `scripts/m9-appserver-e2e.mjs` 真联调确认现场。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 117 条 / 116 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **下一件该做的事**：M11 接入 Claude Code——计划已与用户对齐（P0 探针 → 冻结 PLAN §6.6 → P1 单发唤醒 → P2 会话连续 → P3 模型映射 → P4 文档验收，编码全部走子代理，P1–P3 因同动 wake-runner.mjs 必须串行）；M7 编号仍保留给 Web 面板（PLAN §6.1，细节另议）。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）

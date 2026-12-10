@@ -262,7 +262,11 @@ B(需要)          leader                     A(持有)
 - 任务记录多出 `model`（`provider/model`，放在字段表末尾，旧顺序不变；读盘时保留）；`wg_spawn` 多出可选参数 `model`。
 - 成员侧复核：`selectionFor(task)` 不在白名单 → **不唤醒**，并把拒绝以复命正文说出去：`model-not-allowed：本机不接受 X。可选模型：A, B。任务未执行。`（不让 leader 以为它在干活）。
 - `wg_status.wake.models` 只给 `provider/model` 字符串。
-- **尚未做**：成员在心跳里广播白名单、leader 侧 `wg_spawn` 预检（现在是"送达后由成员拒绝并复命"）。
+- ~~**尚未做**：成员在心跳里广播白名单、leader 侧 `wg_spawn` 预检~~ → **已落地（2026-12-10，M10 收尾）**：
+  - 闸①：心跳 body 在**唤醒开启时**携带 `wakeModels`（`provider/model` 字符串数组）；唤醒关闭则整个字段缺席（=旧客户端口径，leader 视为"未知，跳过预检"）。leader 侧 `normalizeWakeModels` 清洗（非数组=null、丢非字符串/空串、trim、超长截 128、超量截 16），随成员条目落盘、`wg_status.workGroup.members[].wakeModels` 可见、`wg_transfer_leader` 透传；
+  - 闸②：`wg_spawn` 显式指定 `model` 且成员已广播数组（含空数组）而模型不在其中 → 抛 `model-not-allowed`（口径跟随 wrong-assignee：TaskStoreError → -32602，错误对象带 `allowed`），**不建任务**；未指定模型或未广播过则跳过，与旧行为逐字相同；
+  - 裁定：成员先广播后关闭唤醒时，leader **保留**最后广播过的列表（不清空）——第三道闸（成员复核）兜底，且"字段缺席≠清空"保住旧客户端兼容语义；
+  - 用例：`test/wake-models.test.mjs` 7 条（广播可见性/旧客户端兼容/拒绝不建任务/放行/空数组边界/清洗/清洗上屏）。
 
 ### 6.5 M10.1 唤醒失败口径修正（2026-12-10，真机事故逼出来的）
 
