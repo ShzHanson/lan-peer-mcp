@@ -300,6 +300,23 @@ B(需要)          leader                     A(持有)
 
 ---
 
+**CLI 通道定稿（2026-12-10 探针实测后，版本 claude 2.1.329）**
+
+实测事实：无头 `claude -p X --output-format json` exit 0 + `type:result/subtype:success` + `result` 正文 + `session_id`；stderr 恒有一行 `unrecognized_model` 告警（网关模型名不在内置表，**不是失败信号**）；`--resume <id>` 续聊可靠（session_id 不变）；`~/.claude/settings.json` 存网关凭据（ANTHROPIC_*，指向 deepseek 网关，三档模型全映射 deepseek-flash[1m] → 本机 `--model` 是伪开关）；exe 为 366MB 原生 PE（`D:/Software/ClaudeCode/claude.exe`，WinGet Links 指向它）；**无头会话与 Desktop 会话共用同一 transcript 存储**（`~/.claude/projects/<cwd-slug>/<session_id>.jsonl`），列表可见性为强推断、待用户肉眼确认（探针保留 2 条验证材料于 `~/.claude/projects/C--Users-user-AppData-Local-Temp-m11-probe/`）。
+
+通道设计（channel `claude`）：
+
+- **直接 spawn exe**（不走 `node <js>`），args：`-p <instruction> --output-format json --permission-prompts none`，可选 `--model <modelId>`（白名单过完再传）、`--resume <sessionId>`（续聊）、`--name <任务标题>`（列表可读性）。
+- 成功判定：exit 0 + `subtype==="success"` + `is_error!==true` + `result` 非空；stderr 只记日志。
+- 会话连续：runner 内记住 `session_id`，下一条任务 `--resume`；**异常收尾（打断/超时/坏输出）丢弃 sessionId**（M10.1 同款语义），下一条任务开新会话。
+- 隔离：**共享 `~/.claude` 配置目录**（网关凭据在里面，不能重定向）；内层 lan-peer-mcp 靠既有 wake-child stateDir + PORT=0 + WAKE_DEPTH=1 三重护栏隔离。子进程 stdout 只管道解析。
+- attempted 语义与 cli 通道一致：spawn 成功即记（token 可能已烧）。
+- 已知边界：每次无头调用固定吃 ~14k input tokens（`--bare`/`--system-prompt` 裁剪未实测）；permission-mode 不做映射（`--permission-prompts none` 兜底，触发询问的操作一律自动拒）；transcript 有自动清理策略（疑似 30 天），会话列表会自然老化。
+
+**CLI 通道验收口径**：fake-child 单测钉住 args/解析/resume/异常丢弃；真机端到端 = leader 派任务给 Claude Desktop 成员 → 自动唤起 headless claude → 复命落地 → **唤醒会话出现在 Desktop 会话列表（用户肉眼确认）**。
+
+---
+
 ## 7. 风险与未决
 
 1. **A2 的能力落差**（用户已认可）：非 DSH 的 agent 上「拉起」只能排队通知 —— 产品口径差异，须写进工具描述。
