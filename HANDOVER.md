@@ -199,10 +199,19 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 3. **小型加固包**（视前两项进度，赶不上就挪下一批）：已知未做 #1 阶段补收单值、#2 一次性令牌不持久、#4 移交后旧 leader tasks.json 不清理。
 
 批次完成判定：全量 `node --test` 绿 → 版本升 0.1.5-alpha → 提交推送 → 部署 `C:\tools`（内容级验证）→ 本节补结果。两项并行切面：#1 动 `lib/wg-runtime.mjs`+wake 测试，#2 动 `lib/panel.mjs`+`lib/instance.mjs`+`test/panel.test.mjs`，文件面不相交。
+
+#### 第一波结果（2026-12-12 凌晨，两项完成，187 条 / 186 pass / 1 skipped 全绿，主 agent 复跑确认）
+
+- **#1 attemptSeq 小坑：证实为真，两个缺陷已修（失败测试先行）**：
+  - **缺陷 A（wakeTick）**：挑活条件用 `task.report === null` 判「已复命」——correction 后旧 attempt 的 report 还在，新回合被误判已复命；叠加 wake-runner 的 `attempted` 集合按 taskId 一生记账，**唤醒自动化下 wg_correct 完全失效**（任务永远 running；correction 在跑动窗口落地时旧回合还会拿旧结果冒名复命）。修复：复命判断改 per-attempt（`reportSettledForAttempt` = report 非 null 且 `reportedAtSeq === attemptSeq`），回合计账（tried/opened/preStart 三张 Map）在 wg-runtime 这层做（沿用 M10.1 口径、上限仍 WAKE_ATTEMPT_LIMIT），在跑会话属于被越过的旧回合 → 收手重跑；**corrections 拼进唤醒指令**（correction 按设计只追加不改 instruction，不拼则「重做」名存实亡——超出字面最小修复的一处决策，已声明）。
+  - **缺陷 B（task-store merge）**：`incoming.report === null && previous.report !== null` 时无条件保本地草稿并回退 status——复命在途时 leader wg_correct → 成员 status 回退 reported（退出队列）、旧 attempt 草稿被 stale-attempt 永远拒绝但被 resendReports 无限重发 → **双端死锁**。修复：草稿保护按回合定界——`incoming.attemptSeq > 草稿所属 attempt`（correction 已越过）时丢弃草稿、用 leader 的 running；未越过照旧保护（原语义逐字保留）。
+  - 新增测试 4 条（tasks ⑩ 竞态、wake ⑭ correction 后新回合自动重做且指令含 corrections、wake ⑮ 唤醒途中被纠正旧会话收手、task-store merge 草稿定界）；既有 appserver ⑮（M10.1 钉子）在中间版本曾红、修正分支结构后转绿，未动它。attemptSeq 全部 14 个读写点已逐个判定（清单见子代理报告；merge/adopt 全量取 leader 权威无 max/覆盖错误）。
+- **#2 M7 V2 写操作：完成**（PLAN §6.1 定稿逐条落实）：`POST /approve|/spawn|/interrupt|/disband` 四端点，**经 mcp/protocol.mjs 的 callTool 与 MCP 工具面完全同入口**（白名单预检/归属校验/解散清场零重写）；只 leader 角色挂载（现问 `workGroup.raw()`，member/未建组/解散后一律 403）；门禁顺序 token+Origin（`handle` 统一闸）→ 未知写路由 404 → 角色闸 → 体 ≤16 KiB → JSON → 解散 `confirm`=组名（不符 400 `confirm-mismatch`，连工具面都不碰）→ 动作；错误码原样透传（`model-not-allowed` / `unknown-member` / `unknown-task`…）。UI 纯插入（diff 零删除行）：pending 卡「批准」、任务卡「打断」、派工表单（成员下拉+标题+指令+可选模型）、组头「解散」输入组名确认、结果行内显示；只读视图与 3s 轮询一字未动。新增测试 5 条（panel ⑧–⑫）。
+- **#3 小型加固包：第二波进行中**（阶段补收单值 → 关闭阶段历史可查全、一次性令牌持久化 → 重启后无重放窗口）。**#4 移交后旧 leader tasks.json 清理：本批不做**——A 的调查证实 merge/adopt 全量取 leader 权威、无复活通道，「靠 sync 合并」就是设计内的恢复路径；主动清空反而引入丢数据风险，维持已知未做记录。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 178 条 / 177 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 187 条 / 186 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -211,7 +220,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **178 条（177 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **187 条（186 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
