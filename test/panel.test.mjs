@@ -8,6 +8,15 @@
 // ⑤ 禁用态：wg_panel=disabled、无 token 文件、log 无任何 panel 监听痕迹；
 // ⑥ member 视角裁剪跟随 wg_status 既有行为：成员面板只见自己名下任务 + leader 一行成员；
 // ⑦ instance.close() 后面板端口确实释放（net.connect 探测），wg_panel 转 ok:false。
+//
+// M7 V2 写操作（PLAN §6.1 定稿，2026-12-12）：
+// ⑧ POST 门禁与角色硬闸：无/错 token、跨源 Origin → 403；member 与未接线动作入口的实例
+//    写端点一律 403；写路径 GET 404、未知写路径 404；
+// ⑨ approve：pending 成员 → ok；未知 peerId → 工具面 unknown-member 原样透传；
+// ⑩ spawn：正常 → ok 且任务账本出现任务；白名单外模型 → model-not-allowed（继承工具面
+//    预检）且不建任务；体超 16 KiB → 400；
+// ⑪ interrupt：账本内任务 → ok 且转 interrupted；不存在 taskId → unknown-task 原样；
+// ⑫ disband：confirm=组名 → ok；缺失/不符 → 400；解散后写端点随角色摘除（403）。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -368,5 +377,264 @@ test("⑦ close() 后端口释放：net.connect 先通后拒，wg_panel 转 ok:f
   } finally {
     await node.instance.close();
     removeDir(node.stateDir);
+  }
+});
+
+// --- M7 V2 写操作（PLAN §6.1 定稿，2026-12-12） -------------------------------------
+
+/** POST 一次写请求（JSON 体，默认带对 token；payload 传字符串则原样作体）。 */
+function postJson(base, token, pathname, payload, extraHeaders = {}) {
+  return fetch(base + pathname + "?token=" + encodeURIComponent(token), {
+    method: "POST",
+    headers: { "content-type": "application/json", ...extraHeaders },
+    body: typeof payload === "string" ? payload : JSON.stringify(payload),
+  });
+}
+
+/** 面板地址 + token（token 取自 wg_panel 的 urlPath，与 stderr / panel-token 文件同源）。 */
+async function panelOf(instance) {
+  const view = await tool(instance, "wg_panel");
+  assert.equal(view.ok, true);
+  return { base: "http://127.0.0.1:" + view.port, token: view.urlPath.slice("/?token=".length) };
+}
+
+/** leader 建组 + 成员入组（pending，等待批准）。 */
+async function formGroup(leader, member, projectName) {
+  // 先各跑一次工具调用等 ready 落定（传输与面板都在 ready 链上）。
+  assert.equal((await tool(leader.instance, "wg_status")).ok, true);
+  assert.equal((await tool(member.instance, "wg_status")).ok, true);
+  const leaderUrl = "http://127.0.0.1:" + leader.instance.status().transport.port;
+  const code = (await tool(leader.instance, "wg_create", { projectName })).pairCode.code;
+  const joined = await tool(member.instance, "wg_join", { code, endpoint: leaderUrl });
+  assert.equal(joined.ok, true);
+}
+
+test("⑧ V2 门禁：POST 无/错 token 与跨源 Origin 403，member 与未接线动作入口一律 403，写路径 GET/未知路径 404", async () => {
+  const leader = await startInstance({ label: "v2-gate-leader" });
+  const member = await startInstance({ label: "v2-gate-member" });
+  try {
+    // 未接线动作入口（createPanelServer 没拿到 actions）：有效 token 的写请求也一律 403。
+    const bareDir = tempDir("v2-gate-bare");
+    const bare = createPanelServer({
+      stateDir: bareDir,
+      host: "127.0.0.1",
+      port: 0,
+      log: () => {},
+      buildState: () => ({ ok: true }),
+    });
+    try {
+      const { port } = await bare.listen();
+      const res = await fetch(`http://127.0.0.1:${port}/approve?token=${bare.token}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(res.status, 403, "a panel without an action table must not mount any write route");
+      assert.equal((await res.text()).includes(bare.token), false);
+    } finally {
+      await bare.close();
+      removeDir(bareDir);
+    }
+
+    await formGroup(leader, member, "M7 V2 门禁");
+    const { base, token } = await panelOf(leader.instance);
+    const memberPanel = await panelOf(member.instance);
+
+    // POST 与读面同一道 token 门：无 / 错 token 一律 403。
+    let res = await fetch(base + "/spawn", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(res.status, 403);
+    res = await postJson(base, "deadbeef", "/spawn", {});
+    assert.equal(res.status, 403);
+
+    // 跨源 Origin 的 POST 同样 403，且不回显 token。
+    res = await postJson(base, token, "/spawn", {}, { origin: "https://evil.example" });
+    assert.equal(res.status, 403);
+    assert.equal((await res.text()).includes(token), false);
+
+    // member 角色面板：写端点未挂载，任何写请求一律 403（服务端兜底，与 token 无关）。
+    res = await postJson(memberPanel.base, memberPanel.token, "/approve", { peerId: "x" });
+    assert.equal(res.status, 403);
+    res = await postJson(memberPanel.base, memberPanel.token, "/spawn", { peerId: "x", title: "t", instruction: "i" });
+    assert.equal(res.status, 403);
+    res = await postJson(memberPanel.base, memberPanel.token, "/interrupt", { peerId: "x", taskId: "task-1" });
+    assert.equal(res.status, 403);
+    res = await postJson(memberPanel.base, memberPanel.token, "/disband", { confirm: "x" });
+    assert.equal(res.status, 403);
+
+    // 写路径只收 POST：GET 一律 404；未知写路径 404。
+    res = await fetch(base + "/spawn?token=" + encodeURIComponent(token));
+    assert.equal(res.status, 404);
+    res = await postJson(base, token, "/nope", {});
+    assert.equal(res.status, 404);
+  } finally {
+    await leader.instance.close();
+    await member.instance.close();
+    removeDir(leader.stateDir);
+    removeDir(member.stateDir);
+  }
+});
+
+test("⑨ V2 approve：pending 成员 → ok 且成员转 active；未知 peerId → 工具面 unknown-member 原样", async () => {
+  const leader = await startInstance({ label: "v2-approve-leader" });
+  const member = await startInstance({ label: "v2-approve-member" });
+  try {
+    await formGroup(leader, member, "M7 V2 批准");
+    const { base, token } = await panelOf(leader.instance);
+    const memberId = member.instance.status().identity.instanceId;
+
+    const before = await tool(leader.instance, "wg_status");
+    assert.equal(before.workGroup.members[0].peerId, memberId);
+    assert.equal(before.workGroup.members[0].status, "pending");
+
+    const res = await postJson(base, token, "/approve", { peerId: memberId });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, peerId: memberId });
+
+    const after = await tool(leader.instance, "wg_status");
+    assert.equal(after.workGroup.members[0].status, "active", "approval must land in the same member table the tool face reads");
+
+    // 不存在的 peerId：工具面错误码原样透传，不吞不改。
+    const ghost = await postJson(base, token, "/approve", { peerId: "ghost-peer" });
+    assert.equal(ghost.status, 200);
+    assert.deepEqual(await ghost.json(), { ok: false, error: "unknown-member" });
+  } finally {
+    await leader.instance.close();
+    await member.instance.close();
+    removeDir(leader.stateDir);
+    removeDir(member.stateDir);
+  }
+});
+
+test("⑩ V2 spawn：正常 → ok 且任务账本出现任务；白名单外模型 → model-not-allowed 且不建任务；体超 16KiB → 400", async () => {
+  const leader = await startInstance({ label: "v2-spawn-leader" });
+  const member = await startInstance({ label: "v2-spawn-member" });
+  try {
+    await formGroup(leader, member, "M7 V2 派工");
+    const { base, token } = await panelOf(leader.instance);
+    const memberId = member.instance.status().identity.instanceId;
+
+    const res = await postJson(base, token, "/spawn", { peerId: memberId, title: "面板派工", instruction: "做起来" });
+    assert.equal(res.status, 200);
+    const out = await res.json();
+    assert.equal(out.ok, true);
+    assert.match(out.taskId, /^[0-9a-zA-Z._:-]{4,128}$/);
+
+    // 任务账本里真的有这件任务（面板派工与 wg_spawn 同一条路）。
+    const status = await tool(leader.instance, "wg_status");
+    assert.ok(
+      status.tasks.items.some((task) => task.taskId === out.taskId && task.title === "面板派工"),
+      "the spawned task must be in the ledger",
+    );
+
+    // 白名单外的模型：错误码继承自 wg_spawn 的 leader 预检，且一条任务都不建。
+    const touched = leader.instance.context().workGroup.touch(memberId, {
+      wakeModels: ["fake/model-a", "fake/model-b"],
+    });
+    assert.ok(touched, "the heartbeat-equivalent whitelist broadcast must land on the member record");
+    const before = (await tool(leader.instance, "wg_status")).tasks.total;
+    const refused = await postJson(base, token, "/spawn", {
+      peerId: memberId,
+      title: "越权模型",
+      instruction: "不该建",
+      model: "fake/model-c",
+    });
+    assert.equal(refused.status, 200);
+    assert.deepEqual(await refused.json(), { ok: false, error: "model-not-allowed" });
+    assert.equal(
+      (await tool(leader.instance, "wg_status")).tasks.total,
+      before,
+      "a refused spawn must not create a task",
+    );
+
+    // 体超 16 KiB：整包拒绝 400。
+    const huge = await postJson(base, token, "/spawn", {
+      peerId: memberId,
+      title: "大包",
+      instruction: "x".repeat(20000),
+    });
+    assert.equal(huge.status, 400);
+  } finally {
+    await leader.instance.close();
+    await member.instance.close();
+    removeDir(leader.stateDir);
+    removeDir(member.stateDir);
+  }
+});
+
+test("⑪ V2 interrupt：账本内任务 → ok 且转 interrupted；不存在 taskId → 工具面 unknown-task 原样", async () => {
+  const leader = await startInstance({ label: "v2-interrupt-leader" });
+  const member = await startInstance({ label: "v2-interrupt-member" });
+  try {
+    await formGroup(leader, member, "M7 V2 打断");
+    const { base, token } = await panelOf(leader.instance);
+    const memberId = member.instance.status().identity.instanceId;
+
+    // 工具面派一件任务，面板负责打断（任务归属校验继承自工具面）。
+    const spawned = await tool(leader.instance, "wg_spawn", { peerId: memberId, title: "等打断", instruction: "做" });
+    assert.equal(spawned.ok, true);
+    const taskId = spawned.task.taskId;
+
+    const res = await postJson(base, token, "/interrupt", { peerId: memberId, taskId });
+    assert.equal(res.status, 200);
+    const out = await res.json();
+    assert.equal(out.ok, true);
+    assert.equal(out.taskId, taskId);
+    assert.equal(out.status, "interrupted");
+    const view = await tool(leader.instance, "wg_status");
+    assert.equal(view.tasks.items.find((task) => task.taskId === taskId)?.status, "interrupted");
+
+    // 不存在的 taskId：工具面错误码原样透传。
+    const ghost = await postJson(base, token, "/interrupt", { peerId: memberId, taskId: "ghost-task" });
+    assert.equal(ghost.status, 200);
+    assert.deepEqual(await ghost.json(), { ok: false, error: "unknown-task" });
+  } finally {
+    await leader.instance.close();
+    await member.instance.close();
+    removeDir(leader.stateDir);
+    removeDir(member.stateDir);
+  }
+});
+
+test("⑫ V2 disband：confirm=组名 → ok；confirm 缺失/不符 → 400；解散后写端点随角色摘除（403）", async () => {
+  const leader = await startInstance({ label: "v2-disband-leader" });
+  const member = await startInstance({ label: "v2-disband-member" });
+  try {
+    await formGroup(leader, member, "M7 V2 解散");
+    const { base, token } = await panelOf(leader.instance);
+
+    // confirm 缺失 / 不符：一律 400，连工具面都不碰。
+    let res = await postJson(base, token, "/disband", {});
+    assert.equal(res.status, 400);
+    res = await postJson(base, token, "/disband", { confirm: "不是组名" });
+    assert.equal(res.status, 400);
+    res = await postJson(base, token, "/disband", { confirm: "M7 V2 解散组" });
+    assert.equal(res.status, 400);
+
+    // confirm = 组名：解散成功，在线成员收到通知。
+    res = await postJson(base, token, "/disband", { confirm: "M7 V2 解散" });
+    assert.equal(res.status, 200);
+    const out = await res.json();
+    assert.equal(out.ok, true);
+    assert.equal(out.disbanded, true);
+    assert.equal(typeof out.workGroupId, "string");
+
+    // 解散后角色没了 → 写端点摘除：再来的写请求一律 403。
+    const after = await postJson(base, token, "/approve", { peerId: "x" });
+    assert.equal(after.status, 403);
+
+    // 成员侧收到解散通知：wg.json 已清，只留一行 lastDisbanded。
+    const memberView = await tool(member.instance, "wg_status");
+    assert.equal(memberView.identity.role, "unassigned");
+    assert.equal(memberView.workGroup.members.length, 0);
+    assert.ok(memberView.workGroup.lastDisbanded, "the member must keep the one-line disband record");
+  } finally {
+    await leader.instance.close();
+    await member.instance.close();
+    removeDir(leader.stateDir);
+    removeDir(member.stateDir);
   }
 });
