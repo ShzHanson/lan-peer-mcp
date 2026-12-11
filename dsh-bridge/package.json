@@ -1,0 +1,6 @@
+{
+  "name": "lan-peer-mcp-dsh-bridge",
+  "version": "0.1.0-alpha",
+  "type": "module",
+  "main": "lib/index.mjs"
+}

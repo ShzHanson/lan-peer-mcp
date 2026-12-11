@@ -169,6 +169,7 @@ B(需要)          leader                     A(持有)
 - **范围**：V1 **只读**——不提供任何写端点；V2 写操作（批准/派工/打断/解散）后续单独立项。
 - **测试**：token 门（无/错 token 403）、`/state` 无路径正则、禁用态无监听、HTML 含 token 才 200、角色裁剪（member 视角不含他人任务明细——跟随 wg_status 既有裁剪）。
 - **DSH 插件面端口**：随机分配（panelPort: 0，2026-12-11）——避免与 ZCode 侧面板默认 7780 冲突；真实地址从 wg_panel 或 stderr 日志行获取。
+- **原生继承（M12 v2 定稿，2026-12-12）**：不借由老插件——本仓库内置伴生 cordis 插件子包（`dsh-bridge/`：cordis `inject: [sessionController, webServer]`，token 门控的 `POST /api/lan-peer-mcp/inject {prompt, sessionId?}` → sessionController.create/prompt，写 `<bridge stateDir>/bridge.json {url, token}` 供唤醒器发现）；唤醒器 channel dsh 改读 bridge.json 注入。任何装了本插件并注册伴生包的 DSH 环境开箱即得，无需老插件。
 
 ### 6.2 M8 成员侧唤醒器（2026-12-09 实现）
 
