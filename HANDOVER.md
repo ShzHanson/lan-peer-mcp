@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M11 全部完成（含 M10.1 唤醒失败口径修正、M11 接入 Claude：wg_invite_code + Claude Desktop 入组 + claude 唤醒通道含后台会话模式）· 已开源 · 本机多客户端工作组实测通过**（2026-12-11）· 零依赖 · `node --test` **147 条（146 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **22 个**（M11 `wg_invite_code`、M7 `wg_panel`）
-> 版本 `0.1.0-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M11 全部完成 · M7 本地 Web 只读看板 V1 已实现 · M12 DSH 会话注入唤醒通道已实现 · 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · `node --test` **163 条（162 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **22 个**（`wg_invite_code`/`wg_panel`）
+> 版本 `0.1.2-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -165,6 +165,15 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **新工具 `wg_panel`**（第 22 个）：无参只读，返回 `{ ok, listening, port, urlPath: "/?token=…" }`。
 - **测试**：test/panel.test.mjs 7 条（token 门/无路径正则/外来源 403/禁用态/裁剪跟随/端口释放）。
 
+### M12 · DSH 会话注入唤醒通道（2026-12-12，全部完成）
+
+**原理（用户提供的老插件机制文档 `D:\DS-Harness\lan-peers-唤醒机制.md`）**：老插件 `dsh-lan-peers` 在 DSH 应用进程内通过 `sessionController.create/prompt` **注入会话**——注入的会话是 DSH 原生会话，**天然出现在 Desktop 的会话列表里**。新唤醒器照此原理增加 `channel: "dsh"`：任务到达时，通过 DSH 应用的回环 API（`dshBaseUrl` + token 文件换 cookie）把「任务指令 + 复命契约（wg_tasks 领取 / wg_report 复命）」注入一个**新会话或续用会话**——注入的会话由 DSH 自己的 agent 驱动完成并经工作组协议复命（双写幂等）。**全程不 spawn 任何子进程。**
+
+- **`lib/dsh-app-runner.mjs`**（新建）：从老仓库 `lib/runner-dsh.mjs`（434 行，只读参考）拷贝改编的最小 DSH 回环 API 客户端——token 换 cookie（401 重铸一次）、`POST /api/<method>`（client-request/rpcId）、session/list 两段式轮询、投影拆包、空答复 450ms 宽限；裁掉 LAN 对端协议相关部分；注入式 `fetchImpl`/`now`/`log`。
+- **通道语义**：首条任务注入新会话，后续任务 `promptSession` 续用同一 `dshSessionId`；**异常收尾不杀会话**（会话归 DSH 应用管）——超时/取消只放弃等待，注入的会话稍后仍可完成并 wg_report 落账；错误码：`dsh-app-unavailable`（DSH 应用没开/端口不通，retryable）、`dsh-error`（会话消失等终局）。
+- **用户侧一次性配置**（已完成）：Desktop profile 的 lan-peers 条目 `allowRemotePrompts: true` + `listenPort: 17788` + `dshTokenFile`（已有）；`D:/DS-Harness` 在 CLI 信任表（`hasTrustDialogAccepted` 正斜杠键）。
+- **真机验收（2026-12-12）**：DSH 成员 `3c11014a` 用 `wg_invite_code`（`474924`）入组 `e0f868f0` → 冒烟任务复命「收到」。**注入链路终验待办**：成员侧 `C:/Users/user/.lan-peer-mcp-dsh/wake.json` 写入 `{ channel: dsh, dshApp.baseUrl: http://127.0.0.1:2519, dshTokenFile: C:/Users/user/.dsh/lan-peers-desktop/token }` 后，leader 派任务 → 注入会话 → 用户在 DSH 列表肉眼确认。
+- **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
 ### 接手续做（2026-12-10 深夜交接点）
 
 - **现状**：`0.1.0-alpha`（M11 全部完成 + M7 V1 只读看板。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
