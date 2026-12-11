@@ -230,6 +230,70 @@ test("corrections / interrupt 状态机 + merge 让 leader 记录覆盖镜像、
   }
 });
 
+test("merge 的草稿保护只属于草稿所属的 attempt：leader 推进越过即丢弃，未越过照旧保护", () => {
+  const stateDir = tempStateDir("merge-draft-round");
+  try {
+    let clock = 1_780_000_000_000;
+    const store = createTaskStore({ stateDir, now: () => clock });
+    const { task } = store.create({
+      workGroupId: "wg",
+      assigneePeerId: "peer-1",
+      title: "t",
+      instruction: "i",
+      status: "assigned",
+    });
+    const push = (attemptSeq, status) =>
+      store.merge([
+        {
+          taskId: task.taskId,
+          workGroupId: "wg",
+          assigneePeerId: "peer-1",
+          title: "t",
+          instruction: "i",
+          status,
+          attemptSeq,
+          createdAt: task.createdAt,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          report: null,
+        },
+      ]);
+    const draft = (attemptSeq) => {
+      store.setReport(task.taskId, { attemptSeq, text: "没送达的复命", syncedAt: null });
+    };
+
+    // 草稿属于 attempt 1，leader 也还在 attempt 1 → 照旧保护（重发路径负责送达）
+    draft(1);
+    push(1, "assigned");
+    let row = store.get(task.taskId);
+    assert.equal(row.report.text, "没送达的复命", "同 attempt 的草稿不被 leader 的空值冲掉");
+    assert.equal(row.status, "reported", "保草稿时保持本地已复命的状态");
+    assert.equal(row.reportSyncedAt, null);
+    assert.deepEqual(store.pendingSync("peer-1").map((entry) => entry.taskId), [task.taskId]);
+
+    // leader 修正推进到 attempt 2 → attempt 1 的草稿重发注定 stale-attempt：丢弃，任务回 running
+    push(2, "running");
+    row = store.get(task.taskId);
+    assert.equal(row.report, null, "越过草稿所属 attempt 的 correction 丢掉注定 stale 的草稿");
+    assert.equal(row.reportedAtSeq, null);
+    assert.equal(row.reportSyncedAt, null);
+    assert.equal(row.status, "running", "新回合回到待办（纠正=重做）");
+    assert.deepEqual(store.pendingSync("peer-1"), [], "不再有无望的重发欠账");
+
+    // 新回合的草稿配新回合的推进：保护边界跟着 attemptSeq 走，不认任务一生
+    clock += 60_000;
+    draft(2);
+    push(2, "running");
+    row = store.get(task.taskId);
+    assert.equal(row.report.text, "没送达的复命", "attempt 2 的草稿在 attempt 2 内照旧保护");
+    push(3, "running");
+    row = store.get(task.taskId);
+    assert.equal(row.report, null, "attempt 3 一开，attempt 2 的草稿同样让位");
+    assert.equal(row.status, "running");
+  } finally {
+    removeDir(stateDir);
+  }
+});
+
 test("tasks.json 坏行被隔离，账本从空开始而不是抛错", () => {
   const stateDir = tempStateDir("corrupt");
   try {

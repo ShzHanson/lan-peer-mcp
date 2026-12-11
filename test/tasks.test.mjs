@@ -508,6 +508,73 @@ test("⑧ 复命送不到 → 回 peer-unreachable 并留本地草稿；leader �
   }
 });
 
+test("⑩ correction 与在途复命竞态：越过草稿所属 attempt 后草稿不再重发，新 attempt 回到待办并照常复命", async () => {
+  const a = await startNode({ label: "race-a" });
+  let b = null;
+  try {
+    b = await startNode({ label: "race-b" });
+    await groupOf(a, b);
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "t", instruction: "先做 A" });
+    const taskId = spawned.task.taskId;
+    await tool(b, "wg_tasks");
+
+    // leader 下线：成员的复命送不出去，落成本地草稿（attempt 1）
+    await a.peerServer.close();
+    const failed = await toolRaw(b, "wg_report", { taskId, text: "A 方案做完了" });
+    assert.equal(failed.payload.ok, false);
+    assert.equal(failed.payload.code, "peer-unreachable");
+    const draft = JSON.parse(fs.readFileSync(path.join(b.stateDir, TASKS_FILE_NAME), "utf8"));
+    assert.equal(draft.tasks[taskId].reportSyncedAt, null, "草稿在本地等着重发");
+
+    // leader 回来之前先修正：attempt 2 开启（成员此刻不可达，push 落空但不阻塞修正本身）
+    const corrected = await tool(a, "wg_correct", { peerId: b.identity.instanceId, taskId, instruction: "改成 B 方案" });
+    assert.equal(corrected.ok, true);
+    assert.equal(corrected.task.attemptSeq, 2);
+
+    // leader 回来（同一个工作组、同一个端口）
+    const revived = createPeerServer({
+      identity: a.identity,
+      peerStore: a.wg.peerStore,
+      pairCodeStore: a.wg.pairCodeStore,
+      workGroupStore: a.wg.workGroup,
+      taskStore: a.wg.taskStore,
+      port: a.port,
+      host: "127.0.0.1",
+      log: () => {},
+    });
+    await revived.listen();
+    a.peerServer = revived;
+
+    // 上线第一次 wg_tasks：旧 attempt 的草稿重发必被 stale-attempt 拒绝，不许再发；
+    // correction 打开的新 attempt 必须回到待办（纠正=重做），而不是被旧草稿钉在 reported 上。
+    const synced = await tool(b, "wg_tasks");
+    assert.equal(synced.ok, true);
+    assert.equal(synced.resent, 0, "旧 attempt 的草稿重发必被拒，不许再发");
+    assert.equal(synced.count, 1, "correction 让任务回到待办");
+    assert.equal(synced.tasks[0].attemptSeq, 2);
+    assert.equal(synced.tasks[0].status, "running");
+    const mirror = JSON.parse(fs.readFileSync(path.join(b.stateDir, TASKS_FILE_NAME), "utf8"));
+    assert.equal(mirror.tasks[taskId].report, null, "越过草稿所属 attempt 的 correction 丢掉注定 stale 的草稿");
+    assert.equal(mirror.tasks[taskId].status, "running");
+
+    // 成员按新 attempt 复命，leader 收下
+    const reported = await tool(b, "wg_report", { taskId, text: "按 B 方案做完了" });
+    assert.equal(reported.ok, true);
+    assert.equal(reported.task.attemptSeq, 2);
+    const leaderView = await tool(a, "wg_status");
+    assert.equal(leaderView.tasks.items[0].status, "reported");
+    assert.equal(leaderView.tasks.items[0].report.text, "按 B 方案做完了");
+
+    // 再拉一轮：草稿没有还魂，待办也是空的
+    const again = await tool(b, "wg_tasks");
+    assert.equal(again.resent, 0);
+    assert.equal(again.count, 0);
+  } finally {
+    if (b) await b.close();
+    await a.close();
+  }
+});
+
 test("⑨ wg_invite 的对外失败带稳定码：not-paired / peer-unreachable（不再是 -32603）", async () => {
   const a = await startNode({ label: "invite-code-a" });
   try {

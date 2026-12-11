@@ -466,6 +466,90 @@ test("⑫ 可选模型白名单（M10）：能选 provider 也能选模型，白
   }
 });
 
+test("⑭ wg_correct 之后：新 attempt 自动重做，corrections 进入唤醒指令，复命落到 attempt 2", async () => {
+  const prompts = [];
+  const spawnStub = (command, args) => {
+    prompts.push(args[2]);
+    return fakeChild({ stdout: JSON.stringify({ response: `done:${prompts.length}` }) });
+  };
+  const a = await startNode({ label: "cor-wake-a" });
+  const b = await startNode({ label: "cor-wake-b", wake: WAKE_SPEC, wakeSpawn: spawnStub });
+  try {
+    await groupOf(a, b);
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "t", instruction: "先做 A" });
+    const taskId = spawned.task.taskId;
+
+    const first = await b.wg.waking.tick();
+    assert.equal(first.ok, true);
+    assert.deepEqual(prompts, ["先做 A"], "第一回合跑原指令");
+    assert.equal((await tool(a, "wg_status")).tasks.items[0].status, "reported");
+
+    // 修正：attemptSeq 1→2，任务重开 running（push 即时送达成员镜像）
+    const corrected = await tool(a, "wg_correct", { peerId: b.identity.instanceId, taskId, instruction: "改成 B 方案" });
+    assert.equal(corrected.ok, true);
+    assert.equal(corrected.delivered, true);
+
+    // 纠正=重做：下一拍唤醒必须跑新回合，且 corrections 要进指令（否则重做跑的还是老任务）
+    const second = await b.wg.waking.tick();
+    assert.equal(second.ok, true, "correction 推进 attemptSeq 后任务要自动重做，不能拿旧复命挡住新回合");
+    assert.deepEqual(prompts, ["先做 A", "先做 A\n改成 B 方案"], "重做的唤醒指令带着 corrections");
+    const ledger = a.wg.taskStore.get(taskId);
+    assert.equal(ledger.status, "reported");
+    assert.equal(ledger.attemptSeq, 2);
+    assert.equal(ledger.report.text, "done:2", "复命记在新 attempt 上");
+
+    // 已复命的新回合不再重跑
+    await b.wg.waking.tick();
+    assert.equal(prompts.length, 2, "同一回合只跑一次");
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test("⑮ 唤醒途中被 wg_correct：旧回合的会话被收手，新回合带 corrections 重跑", async () => {
+  const prompts = [];
+  let firstChild = null;
+  const spawnStub = (command, args) => {
+    prompts.push(args[2]);
+    if (prompts.length === 1) {
+      // 旧回合：永不自行结束，模拟还在跑的会话
+      firstChild = fakeChild({ auto: false });
+      return firstChild;
+    }
+    return fakeChild({ stdout: JSON.stringify({ response: `done:${prompts.length}` }) });
+  };
+  const a = await startNode({ label: "cor-run-a" });
+  const b = await startNode({ label: "cor-run-b", wake: WAKE_SPEC, wakeSpawn: spawnStub });
+  try {
+    await groupOf(a, b);
+    const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "t", instruction: "先做 A" });
+    const taskId = spawned.task.taskId;
+    const first = b.wg.waking.tick();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(firstChild.killed, false, "第一回合正在跑");
+
+    // 跑动窗口里修正：attempt 2 开了，旧回合的会话不该继续烧
+    const corrected = await tool(a, "wg_correct", { peerId: b.identity.instanceId, taskId, instruction: "改成 B 方案" });
+    assert.equal(corrected.delivered, true);
+
+    const second = await b.wg.waking.tick();
+    assert.equal(firstChild.killed, true, "旧回合的会话被收手");
+    assert.equal(second.ok, true, "同一拍接着起新回合");
+    assert.deepEqual(prompts, ["先做 A", "先做 A\n改成 B 方案"]);
+    const ledger = a.wg.taskStore.get(taskId);
+    assert.equal(ledger.attemptSeq, 2);
+    assert.equal(ledger.report.text, "done:2", "只有新回合复命，旧回合被取消的不冒名顶替");
+    // 收手的假子进程自己不 close：手动收尾。cli 通道 kill 后按 close 结算（同测试 ④ 的口径），
+    // 旧回合以失败收场且不复命 —— 复命只属于跑完的新回合。
+    firstChild.emit("close", 1);
+    assert.equal((await first).ok, false);
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
 test("⑬ 热加载保留 stateDir：wake.json 改动重建 spec 后，子进程身份隔离不丢", async () => {
   const dir = tempDir("statedir");
   const file = path.join(dir, "wake.json");
