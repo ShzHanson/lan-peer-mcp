@@ -188,7 +188,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.4-alpha`（M11 + M7 V1 只读看板 + M12 dsh 注入通道及 P3 工作区/权限选择，全部完成、真机验收过。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.3-alpha——进程内存旧版，盘上已部署 0.1.4-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.6-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次两波收官：attemptSeq 双缺陷修复、面板 V2 写操作、阶段补收多值、令牌烧录持久化）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.3-alpha——进程内存旧版，盘上已部署 0.1.6-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 
 ### 运期批次（2026-12-12 凌晨开工，用户离开、授权「暂由你自行安排」）
 
@@ -207,11 +207,16 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - **缺陷 B（task-store merge）**：`incoming.report === null && previous.report !== null` 时无条件保本地草稿并回退 status——复命在途时 leader wg_correct → 成员 status 回退 reported（退出队列）、旧 attempt 草稿被 stale-attempt 永远拒绝但被 resendReports 无限重发 → **双端死锁**。修复：草稿保护按回合定界——`incoming.attemptSeq > 草稿所属 attempt`（correction 已越过）时丢弃草稿、用 leader 的 running；未越过照旧保护（原语义逐字保留）。
   - 新增测试 4 条（tasks ⑩ 竞态、wake ⑭ correction 后新回合自动重做且指令含 corrections、wake ⑮ 唤醒途中被纠正旧会话收手、task-store merge 草稿定界）；既有 appserver ⑮（M10.1 钉子）在中间版本曾红、修正分支结构后转绿，未动它。attemptSeq 全部 14 个读写点已逐个判定（清单见子代理报告；merge/adopt 全量取 leader 权威无 max/覆盖错误）。
 - **#2 M7 V2 写操作：完成**（PLAN §6.1 定稿逐条落实）：`POST /approve|/spawn|/interrupt|/disband` 四端点，**经 mcp/protocol.mjs 的 callTool 与 MCP 工具面完全同入口**（白名单预检/归属校验/解散清场零重写）；只 leader 角色挂载（现问 `workGroup.raw()`，member/未建组/解散后一律 403）；门禁顺序 token+Origin（`handle` 统一闸）→ 未知写路由 404 → 角色闸 → 体 ≤16 KiB → JSON → 解散 `confirm`=组名（不符 400 `confirm-mismatch`，连工具面都不碰）→ 动作；错误码原样透传（`model-not-allowed` / `unknown-member` / `unknown-task`…）。UI 纯插入（diff 零删除行）：pending 卡「批准」、任务卡「打断」、派工表单（成员下拉+标题+指令+可选模型）、组头「解散」输入组名确认、结果行内显示；只读视图与 3s 轮询一字未动。新增测试 5 条（panel ⑧–⑫）。
-- **#3 小型加固包：第二波进行中**（阶段补收单值 → 关闭阶段历史可查全、一次性令牌持久化 → 重启后无重放窗口）。**#4 移交后旧 leader tasks.json 清理：本批不做**——A 的调查证实 merge/adopt 全量取 leader 权威、无复活通道，「靠 sync 合并」就是设计内的恢复路径；主动清空反而引入丢数据风险，维持已知未做记录。
+- **#3 小型加固包：第二波完成（2026-12-12 凌晨，0.1.6-alpha）**：
+  - **#1 阶段补收单值已修**：`wg.json` 单值 `lastClosedStage` → 有界数组 `closedStages`（最近 8 个，满淘汰最老、同 index 原地替换；实际存储实现在 `lib/workgroup.mjs`，wg-runtime 只做编排）；心跳补收改为回发 `index > sinceStage` 的**每一条**（`mcp/peer-server.mjs` 回包加 `stages` 数组、`stage` 保留最新一条 = 旧客户端逐字节兼容，未发明新报文）；旧单值 wg.json 读入无损迁移（下次写入落成数组）。测试 +3（连关两阶段一拍补收两条 / 淘汰与原地替换 / 旧格式迁移）。
+  - **#2 一次性令牌重放窗口已堵**：烧录记录持久化 `<stateDir>/burned-tokens.json`（0600，tmp+rename 原子写，只存 `tokenHash`(sha256)+burnedAt+expiresAt，原码绝不落盘）；兑码判定点先内存后盘上，命中即 `used` 拒绝；读写顺手惰性清理过期条目；`issue()` 重铸避开盘上已烧码（≤8 次，防持久化自引入的「出生即已烧」死码路径——超出任务字面的一处必要决策，已声明）；坏 JSON 按仓库先例隔离 `.corrupt-*` 重建；解散/离开不触碰该文件。测试 +6（新建 test/pair-burn.test.mjs，含重启后重兑被拒、过期清理、0600/无原码、端到端真配对→进程重建→旧码被拒新码可兑）。
+  - **#4 移交后旧 leader tasks.json 清理：裁决不做**——merge/adopt 全量取 leader 权威、无复活通道，「靠 sync 合并」就是设计内的恢复路径；主动清空有丢数据风险，维持已知未做记录。
+  - **连带修订（主 agent）**：`mcp/protocol.mjs` wg_stage_close 工具描述里的 `lastClosedStage` 表述、`scripts/m51-stage-replay.mjs` 对旧字段的直读（改为数组末条 + 旧格式回退）。
+- **批次收官**：全量 **196 条 / 195 pass / 1 skipped** 全绿（主 agent 复跑确认），版本 **0.1.6-alpha**。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 187 条 / 186 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 196 条 / 195 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -220,7 +225,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **187 条（186 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **196 条（195 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
@@ -239,8 +244,8 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ## 已知未做（记录，未擅自扩张）
 
-1. **阶段补收只补最近一次已关闭阶段**（`wg.json.lastClosedStage` 是单值）；更早的要看本地 `stages.jsonl`。
-2. **一次性令牌集合在内存**：进程重启后 5 分钟内同一令牌技术上可再用一次。
+1. ~~阶段补收只补最近一次已关闭阶段~~ → **已修（0.1.6-alpha）**：`wg.json.closedStages` 有界数组（最近 8 个，满淘汰最老、同 index 原地替换）；心跳补收回发 `index > sinceStage` 的每一条（回包加 `stages` 数组，旧字段 `stage` 保留最新一条，旧客户端逐字节兼容）；旧单值 wg.json 读入无损迁移。
+2. ~~一次性令牌集合在内存~~ → **已修（0.1.6-alpha）**：烧录记录持久化 `<stateDir>/burned-tokens.json`（0600，只存 sha256 哈希+到期，原子写、惰性清理过期条目），重启后同码重兑仍被拒；`issue()` 重铸避开盘上已烧码（防「出生即已烧」死码）。
 3. **资源无撤销路径**：以提供方 404 为准。
 4. **移交后旧 leader 的 `tasks.json` 不主动清空**，靠既有 sync 从新 leader 合并。
 5. **`MAX_BODY_BYTES` 是全局 256 KiB**，对 `/v1/pair` 同样生效；要按路由分开需单独设计。
