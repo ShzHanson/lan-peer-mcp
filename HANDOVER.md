@@ -174,13 +174,24 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **用户侧一次性配置**（已完成）：Desktop profile 的 lan-peers 条目 `allowRemotePrompts: true` + `listenPort: 17788` + `dshTokenFile`（已有）；`D:/DS-Harness` 在 CLI 信任表（`hasTrustDialogAccepted` 正斜杠键）。
 - **真机验收已通过（2026-12-12）**：①入组（`wg_invite_code` `474924` → wg_join → approve → 冒烟复命「收到」）；②注入终验（leader 派任务 → 成员唤醒器读 bridge.json → POST /inject 到 DSH 回环 API → **原生会话注入成功** → 复命回执「已注入 DSH 桌面会话…（会话在 DSH 列表原生可见）」→ reported）。终验过程中还实测了失败路径的诚实复命（`dsh-app-unavailable`：token 文件路径配置错误时，重试 3 次后如实复命失败原因——失败也说话，M10.1 语义在 dsh 通道同样生效）。**注意（已记录的 v2 语义）**：复命正文是注入受理回执；被注入会话自己的结论写在 DSH 会话里（列表可见），其 wg_report 会被幂等去重。会话记录实证：`~/.dsh/sessions/--D-DS-Harness--/` 下含终验指令的会话存在。
 - **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
+
+### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
+
+用户要求恢复老插件「选 DSH 工作区与权限」的能力，口径已定：**工作区默认宿主默认工作区、可指定，指定的不存在则报错；权限默认完全权限**。全部配置级（成员侧 `wake.json` 的 `dshBridge` 段），按任务点名（wg_spawn 级）未做。
+
+- **wake.json**（热加载同既有机制）：`dshBridge.workspace` / `dshBridge.permission` 可选，非空字符串才生效（空白 = 没给）。`workspace` 缺省 → 注入 body 不带键（宿主默认工作区；桥 `config.workspace` 兜底不变）；`permission` 缺省 → body 带默认 `danger-full-access`（`lib/wake-runner.mjs` 的 `DSH_DEFAULT_PERMISSION` 与 `dsh-bridge/lib/index.mjs` 的 `DEFAULT_PERMISSION_PRESET` 各持一份、互不 import，同值靠注释互指）。
+- **桥侧**（inject 扩为四服务 sessionController/webServer/permissionPresets/sessions，缺席照旧诚实降级）：`workspace` 先 `fs.existsSync`（~ 展开 + resolve，与 config 级 workspace 同待遇）不过 → 400 `workspace-not-found`（不注入、任何服务不碰）→ 通道按 `bridge-error` 终局复命；权限照老仓库 runner-ctx.mjs：create 拿 sessionId 后 `sessions.get()` 取**活会话对象** → `permissionPresets.set(对象, 档位名)`，**先设权限再 prompt**（先跑再改等于用错的档位跑一轮）；缺席/取不到/set 抛错 → 跳过 + log 一行，注入照常成功，响应 `{ok, sessionId, permissionApplied}` 如实。仅新建路径设权限（续聊路径恒 false）。权限名不做白名单（不挡宿主自定义预设；出厂表只有 workspace-write / danger-full-access 两个名字）。
+- **测试**：test/dsh-bridge.test.mjs 14 条（+5：存在 cwd+点名透传 / 不存在 400 / 默认档 / 三种服务缺席降级 / set 抛错降级）、test/dsh-channel.test.mjs 9 条（+1：wake.json 带/不带字段 → body 形状）。既有用例零删除零放宽；两处 body 键集断言按新默认 permission 调整（已在任务书里授权）。全套 **178 条 / 177 pass / 1 skipped**，主 agent 复跑确认全绿。
+- **测试抖动加固（同日子代理二轮交付）**：全量并行下 appserver ⑪ 必挂/⑯ 偶挂——固定 `sleep(150)` 双侧脆弱：读侧等不到桩落帧，写侧 cancel 可能打在会话建立之前（产品按 no-session 诚实收手是**正确行为**，是测试假设了 150ms 内必建好；故未改 lib/）。4 处盲等改成有界轮询（新助手 `waitFor` 5s 截止 / `stubLogLines` 容错读，test/appserver.test.mjs 单文件），**断言一字未动**（diff 零 assert 行）。验收：appserver×5 + 全量×3（子代理）+ 主 agent 复跑（全量 + appserver）全绿。
+- **生效方式**：DSH 侧 junction 直连本仓库（已内容级验证：`~/.dsh/profiles/desktop/node_modules/lan-peer-mcp` 与 `lan-peer-mcp-dsh-bridge` 都指向仓库路径，patch 行在）→ **重启 DSH 即生效**，无需复制任何文件。待做真机验收：指定工作区注入（看 cwd 与权限生效）+ 不存在工作区的报错复命。
+
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.0-alpha`（M11 全部完成 + M7 V1 只读看板。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.4-alpha`（M11 + M7 V1 只读看板 + M12 dsh 注入通道及 P3 工作区/权限选择，全部完成。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.1-alpha——进程内存旧版，盘上已部署 0.1.4-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，dsh 注入通道真机验收已过）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 147 条 / 146 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 178 条 / 177 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -189,12 +200,12 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **147 条（146 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **178 条（177 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
 
-- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.0-alpha.tgz`（含 `cordis.patch.yml`）。`files` = `mcp` / `lib` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
+- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.4-alpha.tgz`（含 `cordis.patch.yml` 与 `dsh-bridge/` 子包）。`files` = `mcp` / `lib` / `dsh-bridge` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
 - 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
 - 安装副本自测：`version=0.1.0-alpha`、`transport.listening=true`、22 个工具齐全。
 - **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。

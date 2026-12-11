@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.0.12-alpha`（M0–M11，132 条测试；含 DSH 插件面与三通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`）。
+> 状态：`0.1.4-alpha`（M0–M12 P3，178 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入）。
 
 ## 0. 前置
 
@@ -20,7 +20,7 @@ node <仓库路径>\mcp\server.mjs
 
 ```
 cd <仓库路径>
-npm pack                       # 产出 lan-peer-mcp-0.0.12-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
+npm pack                       # 产出 lan-peer-mcp-0.1.4-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
 mkdir C:\tools\lan-peer-mcp
 tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
 ```
@@ -132,7 +132,8 @@ tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-component
 
 **DSH 桌面版**
 
-- 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction，端口 7789。详见仓库 `cordis.patch.yml`。链接直连仓库 = DSH 侧代码永远与仓库同版，无需复制更新。看板端口**系统随机分配**（不与 ZCode 侧面板的 7780 冲突），地址从 DSH 侧 `wg_panel` 工具或 DSH 日志的 `panel: http://…` 行获取。
+- 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction（伴生桥子包再建一条 `lan-peer-mcp-dsh-bridge` → `<仓库>/dsh-bridge`），端口 7789。详见仓库 `cordis.patch.yml`。链接直连仓库 = DSH 侧代码永远与仓库同版，无需复制更新（改完代码重启 DSH 生效）。看板端口**系统随机分配**（不与 ZCode 侧面板的 7780 冲突），地址从 DSH 侧 `wg_panel` 工具或 DSH 日志的 `panel: http://…` 行获取。
+- 唤醒：`<STATE_DIR>/wake.json`，`channel: dsh` + `dshBridge.bridgeStateFile` 指向伴生桥写的 `<bridge stateDir>/bridge.json`。可选 `dshBridge.workspace`（注入会话的工作区；缺省 = DSH 默认工作区，指定了但路径不存在 → 复命报 `bridge-error`）与 `dshBridge.permission`（会话权限档位；缺省 = `danger-full-access` 完全权限，另一档是 `workspace-write`）。
 
 **任务派发与模型**
 

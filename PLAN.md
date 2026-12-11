@@ -170,6 +170,7 @@ B(需要)          leader                     A(持有)
 - **测试**：token 门（无/错 token 403）、`/state` 无路径正则、禁用态无监听、HTML 含 token 才 200、角色裁剪（member 视角不含他人任务明细——跟随 wg_status 既有裁剪）。
 - **DSH 插件面端口**：随机分配（panelPort: 0，2026-12-11）——避免与 ZCode 侧面板默认 7780 冲突；真实地址从 wg_panel 或 stderr 日志行获取。
 - **原生继承（M12 v2 定稿，2026-12-12）**：不借由老插件——本仓库内置伴生 cordis 插件子包（`dsh-bridge/`：cordis `inject: [sessionController, webServer]`，token 门控的 `POST /api/lan-peer-mcp/inject {prompt, sessionId?}` → sessionController.create/prompt，写 `<bridge stateDir>/bridge.json {url, token}` 供唤醒器发现）；唤醒器 channel dsh 改读 bridge.json 注入。任何装了本插件并注册伴生包的 DSH 环境开箱即得，无需老插件。
+- **工作区与权限选择（M12 P3 定稿，2026-12-11，子代理实现）**：恢复老插件「选 DSH 工作区与权限」的能力，配置级——成员侧 `wake.json` 的 `dshBridge` 段新增可选 `workspace` / `permission`（非空字符串才生效；热加载）。`workspace` 缺省 → 注入 body 不带键 = 宿主默认工作区（桥 `config.workspace` 兜底不变）；给了 → 桥侧 `fs.existsSync`（~ 展开）校验，不存在 → 400 `workspace-not-found`、任何服务不碰，通道按 `bridge-error` 终局复命。`permission` 缺省也带默认 `danger-full-access`（用户定：注入的会话不许被权限挡住）；写入照老仓库 runner-ctx.mjs：create 拿 sessionId 后 `sessions.get()` 取**活会话对象** → `permissionPresets.set(对象, 档位名)`，**先设权限再 prompt**；服务缺席/会话取不到/set 抛错 → 跳过 + log 一行（诚实降级），响应 `permissionApplied` 如实反映。仅新建路径设权限（续聊一次性写入原则）。权限名不做白名单（不挡宿主自定义预设；出厂表只有 workspace-write / danger-full-access）。按任务点名（wg_spawn 级）未做——本轮只恢复配置级，与老插件 UX 对齐。
 
 ### 6.2 M8 成员侧唤醒器（2026-12-09 实现）
 
