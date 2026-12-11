@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M11 全部完成（含 M10.1 唤醒失败口径修正、M11 接入 Claude：wg_invite_code + Claude Desktop 入组 + claude 唤醒通道含后台会话模式）· 已开源 · 本机多客户端工作组实测通过**（2026-12-11）· 零依赖 · `node --test` **140 条（139 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **21 个**（M11 起新增 `wg_invite_code`）
-> 版本 `0.0.14-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M11 全部完成（含 M10.1 唤醒失败口径修正、M11 接入 Claude：wg_invite_code + Claude Desktop 入组 + claude 唤醒通道含后台会话模式）· 已开源 · 本机多客户端工作组实测通过**（2026-12-11）· 零依赖 · `node --test` **147 条（146 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **22 个**（M11 `wg_invite_code`、M7 `wg_panel`）
+> 版本 `0.1.0-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -139,7 +139,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
   - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
 - **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
-- **历史补充（M11 早期，详见「M11」节与 PLAN §6.6）**：M11 期间本节曾滚动记录组拓扑变化（3debd229 解散 → 新组 e0f868f0「lan-peer-mcp 联调（ZCode×Claude）」，leader=0c5cb7a4，member=6c634a2e）、三个实测教训（claude_desktop_config.json 只对聊天面生效、第二实例必须 `LAN_PEER_MCP_PORT=0`、配对码只在 leader 内存）与 P1 阶段事实；权威口径以「M11」节与「接手续做」为准。
+- **历史补充**：M11 早期本节滚动记录过组拓扑（3debd229 解散 → e0f868f0）、三个实测教训与 P1 阶段事实；权威口径已收编进「M11」节，此处不再重复。
 
 ### M10 收尾 · 白名单三道闸补全（2026-12-10，子代理实现）
 
@@ -157,9 +157,17 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **真机验收（0.0.14）**：离线派工 → 心跳拉取 → 自动唤起（信任通过）→ 复命「收到」→ reported；注册表干净、零残留。**Desktop 列表可见性**：`-p` 会话不进列表；`--bg` 会话在 stop 后由 Desktop 自动弹「Import session」，导入即进列表，导入后 `-p --resume` 的轮次 Desktop 实时跟随（用户肉眼确认）。
 - **文档**：INSTALL.md §3（两处挂载面）+ §7（按客户端互联经验：ZCode env 不透传 / Claude env 透传与坑 / DSH 插件 / 多机协作流程）。
 
+### M7 · 本地 Web 只读看板 V1（2026-12-11）
+
+
+- **`lib/panel.mjs`**：`createPanelServer({ stateDir, host, port, log, buildState })`——127.0.0.1 独立 HTTP；token 门（query 或 `x-panel-token` 头，randomBytes 32hex，启动生成 → stderr 打完整 URL → 写 `<stateDir>/panel-token` 0600，每次启动轮换）+ Origin/Referer 同源门（解析失败一律不信）；`/state` 复用 wg_status 同一构建函数（buildStatusPayload）+ stages/resources 只读视图（`stageTrail()`/`resourceLedger()`），按角色裁剪；UI 单文件内嵌 HTML/JS，3s 轮询。
+- **接线**：`LAN_PEER_MCP_PANEL_PORT`（默认 7780；0=随机；off=禁用）；listen 失败只 log、`wg_panel` 回 ok:false，不影响 MCP 主面；close() 同款收口。
+- **新工具 `wg_panel`**（第 22 个）：无参只读，返回 `{ ok, listening, port, urlPath: "/?token=…" }`。
+- **测试**：test/panel.test.mjs 7 条（token 门/无路径正则/外来源 403/禁用态/裁剪跟随/端口释放）。
+
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.0.12-alpha`（M11 全部完成：`wg_invite_code`、Claude Desktop 入组、claude 唤醒通道端到端闭环——离线派工 → 心跳拉取 → 自动唤起 headless claude → 复命「收到」）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.0-alpha`（M11 全部完成 + M7 V1 只读看板。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
@@ -172,7 +180,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **140 条（139 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **147 条（146 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
@@ -196,7 +204,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 3. **资源无撤销路径**：以提供方 404 为准。
 4. **移交后旧 leader 的 `tasks.json` 不主动清空**，靠既有 sync 从新 leader 合并。
 5. **`MAX_BODY_BYTES` 是全局 256 KiB**，对 `/v1/pair` 同样生效；要按路由分开需单独设计。
-6. **M7 面板未开工**（见 `PLAN.md` §6.1）。
+6. ~~M7 面板未开工~~ → **V1 只读看板已实现（0.1.0-alpha，M7）**：`lib/panel.mjs`，127.0.0.1 + `LAN_PEER_MCP_PANEL_PORT`（默认 7780/off）+ token/Origin 双门；`/state` 复用 wg_status 构建（路径免洗、按角色裁剪）；UI 单文件 3s 轮询。V2 写操作未做；DSH 插件面的 panelPort 配置项未做（默认 7780 已生效）。
 7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode（`zcode 0.18.0`）与 Claude（`claude` 2.1.329，M11）已验证；没有 CLI 的客户端仍只能「排队 + 通知」。唤醒会话的可见性：ZCode 桌面端**重启后**才可见；Claude Desktop 里 `-p` 会话不可见，**`--bg` 会话在 `claude stop` 后由 Desktop 自动弹「Import session」，导入即进列表**（claude 通道已实现，0.0.13 起）。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。

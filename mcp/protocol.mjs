@@ -25,7 +25,7 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.0.14-alpha";
+export const SERVER_VERSION = "0.1.0-alpha";
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({
@@ -414,6 +414,12 @@ export const TOOLS = Object.freeze([
       required: ["peerId"],
       additionalProperties: false,
     },
+  }),
+  Object.freeze({
+    name: "wg_panel",
+    description:
+      "Local read-only Web panel, no arguments. Returns { ok, listening, port, urlPath } where urlPath is \"/?token=<token>\" — open http://127.0.0.1:<port><urlPath> in a browser on this machine to watch the work group (members, task board, resources, stage history, wake), refreshed every 3 seconds from the same view wg_status builds. The panel binds 127.0.0.1 only and every request must carry this process's token (it is also printed to stderr and kept in the panel-token file, so the URL is not a secret beyond this machine). LAN_PEER_MCP_PANEL_PORT picks the port (default 7780, 0 = OS-assigned, off = disabled — then this tool answers ok:false with reason \"disabled\"). A lost panel port is never fatal: this tool answers ok:false with the reason and the rest of the tool face is unaffected. No filesystem path is ever returned.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
   }),
 ]);
 
@@ -1050,6 +1056,8 @@ export function callTool(name, args, ctx) {
       return toolDisband(input, ctx);
     case "wg_transfer_leader":
       return toolTransferLeader(input, ctx);
+    case "wg_panel":
+      return toolPanel(input, ctx);
     default:
       throw new UnknownToolError(name);
   }
@@ -1255,6 +1263,23 @@ async function toolTransferLeader(input, ctx) {
     role: out.role,
     workGroup: out.workGroup,
   });
+}
+
+// --- M7: the local Web panel finder -----------------------------------------------
+
+/**
+ * Read-only reporter for the panel instance wired in lib/instance.mjs. It never throws and
+ * never needs the work group runtime: a machine with no panel (off, lost port, no identity)
+ * just answers ok:false with the reason. The token rides in urlPath on purpose — it is the
+ * same string stderr and the panel-token file already carry, and it is what makes the URL
+ * recoverable from the client.
+ */
+function toolPanel(_input, ctx) {
+  const view = typeof ctx?.panel?.view === "function" ? ctx.panel.view() : null;
+  if (!view || view.ok !== true) {
+    return textResult({ ok: false, reason: typeof view?.reason === "string" ? view.reason : "unavailable" });
+  }
+  return textResult({ ok: true, listening: true, port: view.port, urlPath: view.urlPath });
 }
 
 // --- dispatch ---

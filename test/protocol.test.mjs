@@ -83,9 +83,10 @@ test("buildInitializeResult echoes the requested version, else defaults", () => 
 });
 
 // 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），M11 又加了
-// wg_invite_code（PLAN §6.6，对既有组重发一次性配对码），断言仍是**精确相等**，只是列表随里程碑
-// 增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
-test("TOOLS is the exact tool table: twenty-one named tools with object inputSchema", () => {
+// wg_invite_code（PLAN §6.6，对既有组重发一次性配对码），M7 再加 wg_panel（PLAN §6.1，本地只读
+// Web 看板的取址工具），断言仍是**精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，
+// 不会被 "包含" 之类的宽松比较放过。
+test("TOOLS is the exact tool table: twenty-two named tools with object inputSchema", () => {
   assert.ok(Array.isArray(TOOLS));
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
@@ -111,6 +112,7 @@ test("TOOLS is the exact tool table: twenty-one named tools with object inputSch
       "wg_leave",
       "wg_disband",
       "wg_transfer_leader",
+      "wg_panel",
     ],
   );
   assert.equal(new Set(TOOLS.map((tool) => tool.name)).size, TOOLS.length);
@@ -201,6 +203,7 @@ test("handleMessage: initialize / ping / tools/list", () => {
     "wg_leave",
     "wg_disband",
     "wg_transfer_leader",
+    "wg_panel",
   ]);
 });
 

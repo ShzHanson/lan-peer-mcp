@@ -16,6 +16,7 @@ import {
   makeResult,
 } from "./protocol.mjs";
 import { DEFAULT_HOST, DEFAULT_PORT, HOST_ENV, PORT_ENV } from "./peer-server.mjs";
+import { PANEL_DEFAULT_PORT, PANEL_PORT_ENV } from "../lib/panel.mjs";
 import { createInstance } from "../lib/instance.mjs";
 import { resolveStateDir } from "../lib/identity.mjs";
 import { readWakeConfig } from "../lib/wake-runner.mjs";
@@ -39,10 +40,19 @@ function envHost() {
   return raw === undefined || String(raw).trim() === "" ? DEFAULT_HOST : String(raw).trim();
 }
 
+// M7: LAN_PEER_MCP_PANEL_PORT — default 7780, 0 = OS-assigned, "off" = no panel at all.
+// Anything unusable falls through to the instance, which logs one line and keeps the panel off.
+function envPanelPort() {
+  const raw = process.env[PANEL_PORT_ENV];
+  const text = raw === undefined || String(raw).trim() === "" ? String(PANEL_DEFAULT_PORT) : String(raw).trim();
+  return text.toLowerCase() === "off" ? "off" : Number(text);
+}
+
 const instance = createInstance({
   port: envPort(),
   host: envHost(),
   stateDir: resolveStateDir(),
+  panelPort: envPanelPort(),
   // M8: LAN_PEER_MCP_WAKE_CLI + LAN_PEER_MCP_WAKE_CWD 同时给齐才启用，默认关闭。
   wake: readWakeConfig(process.env),
   log,
