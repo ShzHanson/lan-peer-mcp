@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M10 全部完成（含 M10.1 失败口径修正 + M10 收尾）· M11 接入 Claude 进行中 · 已开源 · 本机双面接入已验通**（2026-12-10）· 零依赖 · `node --test` **128 条（127 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **21 个**（M11 起新增 `wg_invite_code`）
-> 版本 `0.0.12-alpha`（… + M11 wg_invite_code + claude 唤醒通道 + 两个 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M11 全部完成（含 M10.1 唤醒失败口径修正、M11 接入 Claude：wg_invite_code + Claude Desktop 入组 + claude 唤醒通道含后台会话模式）· 已开源 · 本机多客户端工作组实测通过**（2026-12-11）· 零依赖 · `node --test` **140 条（139 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **21 个**（M11 起新增 `wg_invite_code`）
+> 版本 `0.0.14-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -24,13 +24,13 @@
 
 **最新一条腿**：`M8` 成员侧唤醒器（2026-12-09）——任务到达即起子进程跑客户端 CLI（ZCode `-p --json`），取 `response` 自动复命，成员侧不再需要人先说话。开关/护栏/已知边界见 `PLAN.md` §6.2，真联调脚本 `scripts/m8-wake-e2e.mjs`。
 
-**当前唯一未完成的外部件**：`0.0.2-alpha` 的提交 `9a5c189` **尚未 push**（当日 github.com:443 连不上，两次失败；网络恢复后 `git push origin main` 即可）。
+**外部状态**：远端已全部同步（github 时段性抽风，以 `git status -sb` 的 ahead 数为准）。
 
 ## 怎么跑
 
 ```
 cd D:\DS-Harness\lan-peer-mcp
-node --test                # 全量（81 条）
+node --test                # 全量（140 条）
 node mcp/server.mjs        # 直接起 MCP stdio 进程，手灌 JSON-RPC 帧调试
 node scripts/m6-org-ops.mjs   # 三进程真联调：建组→退出→移交→解散
 ```
@@ -139,7 +139,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - 打断/超时收尾：同步让位（client/sessionId 置空）→ stop 帧发给临终 client、**等回话 ≤5s 再 close**（立刻 kill 会在 Windows 管道竞态下丢帧，真桩实测）→ 下一条任务必落全新会话；
   - `ensureSession` 入口发现 client 已死即丢弃重建；热加载重建 spec 时保留 `stateDir`（否则子进程身份隔离静默失效）。
 - **用例**：appserver ⑭（终局失败复命+脱敏）/ ⑮（重试到上限后放弃并复命、`attempted` 不记没开跑的）/ ⑯（打断后全新会话）；wake ⑤⑧ 改钉新语义（失败要复命），wake ⑬（热加载保留 stateDir）。全量 110 条 / 109 pass / 1 skipped。
-- **遗留下一步**：M10 四条缺陷全部修完（1–3 见 M10.1，4 见「M10 收尾」）；另外「打断后 leader 纠正（attemptSeq 推进）也无法让到顶的任务复活」是小坑，未处理。当前里程碑：**M11 接入 Claude（软件侧已通，2026-12-10）**。新组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：**leader = 0c5cb7a4（ZCode，我）**，**member = 6c634a2e（Claude Desktop，Cowork/Code 会话，0.0.9，随机端口 7038）**；冒烟闭环（wg_spawn → Claude wg_tasks 领取 → wg_report「收到」→ reported）。旧组 3debd229（10 条历史任务）已解散快照。**三个实测教训**：① `claude_desktop_config.json` 只对聊天版 Desktop 生效，**Cowork/Code 会话的 MCP 挂载点是 `~/.claude.json` 的 mcpServers**（会透传 env）；② 第二个实例必须 `LAN_PEER_MCP_PORT=0`（默认 7788 会与 ZCode 撞）；③ 配对码只在运行进程内存里（不落盘）—— leader 重启后旧码消失、0.0.8 leader 没法给既有组补发码，这正是 `wg_invite_code` 存在的理由（leader 升 0.0.9 后即可随时补码）。Claude 软件成员 = 排队+通知（无 CLI 不自动唤醒）；CLI 通道已实测并实现（P0 探针 + P1 通道代码，PLAN §6.6 定稿）：claude 2.1.329 在 PATH（WinGet → D:/Software/ClaudeCode/claude.exe，原生 PE 直接 spawn）；`--resume` 续聊可靠；无头会话与 Desktop 共用 transcript 存储（列表可见性待用户肉眼确认，验证材料在 ~/.claude/projects/C--Users-user-AppData-Local-Temp-m11-probe/）；本机网关把 --model 伪开关化。**端到端已通（2026-12-10，0.0.12）**：成员侧 ~/.lan-peer-mcp-claude/wake.json = { channel:claude, cli:WinGet 入口, cwd:D:/DS-Harness, timeoutMs:600000 }（不配 models → 不传 --model，用 CLI settings 默认；cwd 选父目录是为了让会话落进用户工作区对应的 transcript 组）。实测闭环：离线派工 → 成员心跳拉取 → 自动唤起 headless claude → 复命「收到」→ reported。**途中修掉两个 Desktop env 污染缺陷**：①成员 env 里的 ANTHROPIC_*（Cowork 网关凭据）会覆盖 settings.json → authentication_failed；②注入的 CLAUDE_CONFIG_DIR 指向 Desktop 私有目录 → Not logged in（实测：干净 env loggedIn:true，重定向即 false）。修法：envFor 的 claude 分支剥 ANTHROPIC_*/CLAUDE_CODE_*/CLAUDE_CONFIG_DIR 三个前缀并回填 homedir/.claude。**列表可见性结论（用户肉眼确认）**：`-p` 无头会话不进 Desktop 会话列表（cwd 与工作区相同也不行，早期「按 cwd 分组即可见」的推断是错的）。能进列表的路径是 `--bg` 后台会话 → `claude stop` → Desktop「Import session」导入；导入后用 `-p --resume` 续聊，Desktop 会跟着显示。**所以 0.0.12 的唤醒会话目前不进列表。** 下一步把 claude 通道改成「首条 `--bg`，之后 `-p --resume`」，实测事实见 `PLAN.md` §6.6。M7 编号仍保留给 Web 面板。
+- **历史补充（M11 早期，详见「M11」节与 PLAN §6.6）**：M11 期间本节曾滚动记录组拓扑变化（3debd229 解散 → 新组 e0f868f0「lan-peer-mcp 联调（ZCode×Claude）」，leader=0c5cb7a4，member=6c634a2e）、三个实测教训（claude_desktop_config.json 只对聊天面生效、第二实例必须 `LAN_PEER_MCP_PORT=0`、配对码只在 leader 内存）与 P1 阶段事实；权威口径以「M11」节与「接手续做」为准。
 
 ### M10 收尾 · 白名单三道闸补全（2026-12-10，子代理实现）
 
@@ -148,13 +148,22 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **裁定**：成员关闭唤醒后 leader 保留最后广播列表（不清空，第三道闸兜底）。
 - 实现由子代理完成（lib/workgroup.mjs / mcp/peer-server.mjs / lib/wg-runtime.mjs / test/wake-models.test.mjs），leader 验收。改动在 `0.0.8-alpha`。
 
+### M11 · 接入 Claude（2026-12-10/11，全部完成）
+
+- **`wg_invite_code`**（第 21 个工具）：leader 对既有组重发一次性配对码——此前配对码只在建组时发一次，既有组无法接纳全新成员。用例 org-ops ⑧–⑪。
+- **Claude Desktop 入组**：挂载点 `~/.claude.json` 顶层 `mcpServers`（聊天面的 claude_desktop_config.json 无效；改前必须完全退出应用），env 会透传（独立 `STATE_DIR` + `PORT=0`）。组 `e0f868f0`：leader=ZCode `0c5cb7a4`，member=Claude Desktop `6c634a2e`。冒烟：wg_spawn → Claude wg_tasks 领取 → wg_report「收到」。
+- **claude 唤醒通道**（PLAN §6.6）：`channel: claude`，直接 spawn 原生 `claude.exe`。三个 env 缺陷迭代后定稿：子进程剥 `ANTHROPIC_*`/`CLAUDE_CODE_*`/`CLAUDE_CONFIG_DIR` 且**不回填**（Desktop 注入的网关凭据会覆盖 settings.json；设了 CLAUDE_CONFIG_DIR 哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 未信任/未登录；不设才是登录态+信任记录所在）。
+- **P2 后台会话模式**（0.0.13/14）：首条任务 `claude --bg "<指令>" --name <标题>` → 3s 轮询 `claude agents --json` → `state:done` 后从 transcript（`~/.claude/projects/*/<sessionId>.jsonl`）取回答 → `claude stop`；后续任务 `-p --resume` 续聊同一条会话。新增错误码 `workspace-untrusted`（`--bg` 硬失败于未信任 cwd，需一次性人工接受）/ `claude-blocked`（如未登录）/ `claude-stopped`。
+- **真机验收（0.0.14）**：离线派工 → 心跳拉取 → 自动唤起（信任通过）→ 复命「收到」→ reported；注册表干净、零残留。**Desktop 列表可见性**：`-p` 会话不进列表；`--bg` 会话在 stop 后由 Desktop 自动弹「Import session」，导入即进列表，导入后 `-p --resume` 的轮次 Desktop 实时跟随（用户肉眼确认）。
+- **文档**：INSTALL.md §3（两处挂载面）+ §7（按客户端互联经验：ZCode env 不透传 / Claude env 透传与坑 / DSH 插件 / 多机协作流程）。
+
 ### 接手续做（2026-12-10 深夜交接点）
 
 - **现状**：`0.0.12-alpha`（M11 全部完成：`wg_invite_code`、Claude Desktop 入组、claude 唤醒通道端到端闭环——离线派工 → 心跳拉取 → 自动唤起 headless claude → 复命「收到」）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.0.12），member = Claude Desktop `6c634a2e`（随机端口，stateDir `~/.lan-peer-mcp-claude`，运行 0.0.12）。旧组 `3debd229` 已解散快照；DSH 侧离线。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
-- **未 push**：github 当晚反复连不上，本地可能滞留个别文档提交，以 `git status -sb` 的 ahead 数为准；网络恢复后 `git push origin main`。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 132 条 / 131 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 140 条 / 139 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -163,14 +172,14 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **110 条（109 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **140 条（139 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
 
-- 打包：`npm pack` → `dist/lan-peer-mcp-0.0.2-alpha.tgz`（75,841 B / 26 files，含 `cordis.patch.yml`）。`files` = `mcp` / `lib` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
+- 打包：`npm pack` → `dist/lan-peer-mcp-0.0.14-alpha.tgz`（含 `cordis.patch.yml`）。`files` = `mcp` / `lib` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
 - 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
-- 安装副本自测：`version=0.0.2-alpha`、`transport.listening=true`、20 个工具齐全。
+- 安装副本自测：`version=0.0.14-alpha`、`transport.listening=true`、21 个工具齐全。
 - **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。
 - **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、21 个 `wg_*` 出现在工具表（M11 起）。
 
@@ -188,11 +197,11 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 4. **移交后旧 leader 的 `tasks.json` 不主动清空**，靠既有 sync 从新 leader 合并。
 5. **`MAX_BODY_BYTES` 是全局 256 KiB**，对 `/v1/pair` 同样生效；要按路由分开需单独设计。
 6. **M7 面板未开工**（见 `PLAN.md` §6.1）。
-7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode（`zcode 0.18.0`）与 Claude（`claude` 2.1.329，M11）已验证；没有 CLI 的客户端仍只能「排队 + 通知」。唤醒会话的可见性：ZCode 桌面端**重启后**才可见；Claude Desktop 里 `-p` 会话不可见，只有 `--bg` 会话经导入后才进列表（claude 通道改成 `--bg` 起手的工作未做）。
+7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode（`zcode 0.18.0`）与 Claude（`claude` 2.1.329，M11）已验证；没有 CLI 的客户端仍只能「排队 + 通知」。唤醒会话的可见性：ZCode 桌面端**重启后**才可见；Claude Desktop 里 `-p` 会话不可见，**`--bg` 会话在 `claude stop` 后由 Desktop 自动弹「Import session」，导入即进列表**（claude 通道已实现，0.0.13 起）。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
 10. **M9 的权限请求默认拒绝**（见上，配 `mode:"yolo"` 时不产生权限询问），需要工具的任务会降级。
-11. ~~M10 唤醒器三个待修缺陷~~ → **M10.1 已修**（失败沉默/不重试/半个会话，见「M10.1」一节）；剩「心跳广播白名单 + leader 预检」未做。
+11. ~~M10 唤醒器四个待修缺陷~~ → **全部已修**（1–3 见「M10.1」，4 广播+预检见「M10 收尾」，均 2026-12-10/11 完成）。
 12. **DSH 桌面 renderer 会 OOM**：2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`（dsh-desktop 0.2.2-rc.5 / Electron 44.7.0）。长会话 + 大块工具输出是诱因，控制单轮输出、长会话定期重开。
 
 ## 与 lan-peers 的关系
