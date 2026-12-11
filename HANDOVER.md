@@ -30,7 +30,7 @@
 
 ```
 cd D:\DS-Harness\lan-peer-mcp
-node --test                # 全量（140 条）
+node --test                # 全量（147 条）
 node mcp/server.mjs        # 直接起 MCP stdio 进程，手灌 JSON-RPC 帧调试
 node scripts/m6-org-ops.mjs   # 三进程真联调：建组→退出→移交→解散
 ```
@@ -171,7 +171,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 140 条 / 139 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 147 条 / 146 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -185,9 +185,9 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ## 分发与安装
 
-- 打包：`npm pack` → `dist/lan-peer-mcp-0.0.14-alpha.tgz`（含 `cordis.patch.yml`）。`files` = `mcp` / `lib` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
+- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.0-alpha.tgz`（含 `cordis.patch.yml`）。`files` = `mcp` / `lib` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
 - 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
-- 安装副本自测：`version=0.0.14-alpha`、`transport.listening=true`、21 个工具齐全。
+- 安装副本自测：`version=0.1.0-alpha`、`transport.listening=true`、22 个工具齐全。
 - **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。
 - **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、21 个 `wg_*` 出现在工具表（M11 起）。
 
