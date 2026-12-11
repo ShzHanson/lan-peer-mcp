@@ -244,7 +244,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 3. **资源无撤销路径**：以提供方 404 为准。
 4. **移交后旧 leader 的 `tasks.json` 不主动清空**，靠既有 sync 从新 leader 合并。
 5. **`MAX_BODY_BYTES` 是全局 256 KiB**，对 `/v1/pair` 同样生效；要按路由分开需单独设计。
-6. ~~M7 面板未开工~~ → **V1 只读看板已实现（0.1.0-alpha，M7）**：`lib/panel.mjs`，127.0.0.1 + `LAN_PEER_MCP_PANEL_PORT`（默认 7780/off）+ token/Origin 双门；`/state` 复用 wg_status 构建（路径免洗、按角色裁剪）；UI 单文件 3s 轮询。V2 写操作未做；DSH 插件面的 panelPort 配置项未做（默认 7780 已生效）。
+6. ~~M7 面板未开工~~ → **V1 只读看板（0.1.0-alpha）+ V2 写操作（0.1.5-alpha）均已实现**：`lib/panel.mjs`，127.0.0.1 + `LAN_PEER_MCP_PANEL_PORT`（默认 7780/off）+ token/Origin 双门；`/state` 复用 wg_status 构建（路径免洗、按角色裁剪）；UI 单文件 3s 轮询。V2：leader 角色挂 `POST /approve|/spawn|/interrupt|/disband`（与 MCP 工具面同入口，解散需 `confirm`=组名；见「运期批次第一波结果」）。DSH 插件面的 panelPort 配置项未做（默认随机分配已生效）。
 7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode（`zcode 0.18.0`）与 Claude（`claude` 2.1.329，M11）已验证；没有 CLI 的客户端仍只能「排队 + 通知」。唤醒会话的可见性：ZCode 桌面端**重启后**才可见；Claude Desktop 里 `-p` 会话不可见，**`--bg` 会话在 `claude stop` 后由 Desktop 自动弹「Import session」，导入即进列表**（claude 通道已实现，0.0.13 起）。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
