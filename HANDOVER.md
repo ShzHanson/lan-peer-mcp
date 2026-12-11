@@ -188,7 +188,17 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.4-alpha`（M11 + M7 V1 只读看板 + M12 dsh 注入通道及 P3 工作区/权限选择，全部完成。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.1-alpha——进程内存旧版，盘上已部署 0.1.4-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，dsh 注入通道真机验收已过）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.4-alpha`（M11 + M7 V1 只读看板 + M12 dsh 注入通道及 P3 工作区/权限选择，全部完成、真机验收过。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.3-alpha——进程内存旧版，盘上已部署 0.1.4-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+
+### 运期批次（2026-12-12 凌晨开工，用户离开、授权「暂由你自行安排」）
+
+用户指示「先更新 handover，然后做运期项」。本批次的单与顺序（主 agent 安排、子代理编码、主 agent 验收）：
+
+1. **attemptSeq 小坑调查**（旧记于 M11 接续段「小坑候选：attemptSeq 推进后让到顶任务复活」）：先证伪/证实（枚举 attemptSeq 全部读写点 → 逐个判定设计/意外 → 意外则先写失败测试再最小修复；即便证实无坑也要留下钉语义的回归测试 ≥1 条）。不许动 M10.1 复命语义与「correction 重开任务」的既定设计。
+2. **M7 V2 写操作**（定稿已写进 PLAN §6.1）：仅四操作 批准/派工/打断/解散；只 leader 角色可写（服务端 403 兜底）；复用 wg-runtime 既有函数不重写逻辑；token+Origin 双门照旧；解散需 `confirm` = 组名。
+3. **小型加固包**（视前两项进度，赶不上就挪下一批）：已知未做 #1 阶段补收单值、#2 一次性令牌不持久、#4 移交后旧 leader tasks.json 不清理。
+
+批次完成判定：全量 `node --test` 绿 → 版本升 0.1.5-alpha → 提交推送 → 部署 `C:\tools`（内容级验证）→ 本节补结果。两项并行切面：#1 动 `lib/wg-runtime.mjs`+wake 测试，#2 动 `lib/panel.mjs`+`lib/instance.mjs`+`test/panel.test.mjs`，文件面不相交。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。

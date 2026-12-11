@@ -172,6 +172,16 @@ B(需要)          leader                     A(持有)
 - **原生继承（M12 v2 定稿，2026-12-12）**：不借由老插件——本仓库内置伴生 cordis 插件子包（`dsh-bridge/`：cordis `inject: [sessionController, webServer]`，token 门控的 `POST /api/lan-peer-mcp/inject {prompt, sessionId?}` → sessionController.create/prompt，写 `<bridge stateDir>/bridge.json {url, token}` 供唤醒器发现）；唤醒器 channel dsh 改读 bridge.json 注入。任何装了本插件并注册伴生包的 DSH 环境开箱即得，无需老插件。
 - **工作区与权限选择（M12 P3 定稿，2026-12-11，子代理实现）**：恢复老插件「选 DSH 工作区与权限」的能力，配置级——成员侧 `wake.json` 的 `dshBridge` 段新增可选 `workspace` / `permission`（非空字符串才生效；热加载）。`workspace` 缺省 → 注入 body 不带键 = 宿主默认工作区（桥 `config.workspace` 兜底不变）；给了 → 桥侧 `fs.existsSync`（~ 展开）校验，不存在 → 400 `workspace-not-found`、任何服务不碰，通道按 `bridge-error` 终局复命。`permission` 缺省也带默认 `danger-full-access`（用户定：注入的会话不许被权限挡住）；写入照老仓库 runner-ctx.mjs：create 拿 sessionId 后 `sessions.get()` 取**活会话对象** → `permissionPresets.set(对象, 档位名)`，**先设权限再 prompt**；服务缺席/会话取不到/set 抛错 → 跳过 + log 一行（诚实降级），响应 `permissionApplied` 如实反映。仅新建路径设权限（续聊一次性写入原则）。权限名不做白名单（不挡宿主自定义预设；出厂表只有 workspace-write / danger-full-access）。按任务点名（wg_spawn 级）未做——本轮只恢复配置级，与老插件 UX 对齐。
 
+**M7 V2 写操作定稿（2026-12-12，运期批次 #2）**
+
+- **范围**：只做四个操作——批准成员 / 派工 / 打断任务 / 解散组。correct、资源注册、阶段关闭、移交等不进 V2。
+- **角色硬闸**：写端点只在本实例 `role=leader` 时挂载；member 角色面板对任何写请求一律 403（服务端兜底，UI 只是隐藏入口）。
+- **复用不重写**：四个端点走 wg_* 工具面同一条实现路径（approve/spawn/interrupt/disband 的既有函数），面板只做 HTTP 壳——spawn 的模型白名单预检、interrupt 的任务归属校验、解散的清场流程全部继承，不许在面板里复制第二份逻辑。
+- **门禁**：与读面同一个 token（query `?token=` / `x-panel-token`）+ Origin/Referer 同源 + 仅 POST + JSON 体上限 16 KiB；解散必须带 `confirm` 字段且值 = 组名，否则拒绝（UI 引导输入）。
+- **UI**：成员卡「批准」（仅 pending 成员显示）、任务卡「打断」、派工表单（成员下拉 + 标题 + 指令 + 可选模型留空=白名单第一条）、组头「解散」（输入组名确认）；结果行内提示 ok 或错误码；3s 轮询照旧。
+- **失败诚实**：工具面错误码原样透传给页面（`model-not-allowed` / `not-paired` / `transport-unavailable` / `already-*`…），不吞不改不翻译。
+- **测试**：token/Origin 门在 POST 上同样生效；member 角色 403；四操作各自的 ok 与典型失败路径（含解散 confirm 不符、spawn 模型不在白名单）；既有只读用例零改动。
+
 ### 6.2 M8 成员侧唤醒器（2026-12-09 实现）
 
 **它补的是哪条缝**：MCP 只能服务拉起它的那个客户端，member 的 agent 不被唤起就不会 `wg_tasks`（A2 第 3 种情形）。ZCode 自带无头 CLI，于是「任务到了没人干活」可以变成「任务到了自己起一个会话去干」。
