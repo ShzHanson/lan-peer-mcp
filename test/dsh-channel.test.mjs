@@ -26,6 +26,7 @@ import {
   createWakeRunner,
   readWakeConfig,
   readWakeSpecFile,
+  DSH_DEFAULT_PERMISSION,
   DSH_INJECT_RECEIPT,
   WAKE_CHANNEL_ENV,
   WAKE_CLI_ENV,
@@ -290,7 +291,8 @@ test("dsh ② 注入形状：现读 bridge.json → POST <url> 带 x-bridge-toke
     assert.equal(call.method, "POST");
     assert.equal(call.headers["x-bridge-token"], BRIDGE_TOKEN, "token 现读自 bridge.json");
     assert.equal(call.headers["Content-Type"], "application/json");
-    assert.deepEqual(Object.keys(call.body).sort(), ["prompt"], "首条任务没有会话 id：body 不带 sessionId 键");
+    assert.deepEqual(Object.keys(call.body).sort(), ["permission", "prompt"], "首条任务没有会话 id：body 不带 sessionId 键；permission 缺省也带（默认完全权限）");
+    assert.equal(call.body.permission, DSH_DEFAULT_PERMISSION, "wake.json 没配 permission → 注入 body 带默认完全权限档位名");
     assert.ok(call.body.prompt.startsWith("盘点库存"), "指令原文一个字不改，在 prompt 开头");
     assert.ok(call.body.prompt.includes("wg_tasks"), "契约告知：领取任务用 wg_tasks");
     assert.ok(call.body.prompt.includes("wg_report"), "契约告知：完成用 wg_report 复命");
@@ -366,7 +368,7 @@ test("dsh ④ 续聊与现读：第二条任务带同一 sessionId；bridge.json
     const first = await runner.run({ taskId: "dsh4-a", instruction: "第一条" });
     assert.equal(first.ok, true);
     assert.equal(first.sessionId, sessionId);
-    assert.deepEqual(Object.keys(calls[0].body).sort(), ["prompt"], "第一条不带 sessionId");
+    assert.deepEqual(Object.keys(calls[0].body).sort(), ["permission", "prompt"], "第一条不带 sessionId；permission 缺省也带（默认完全权限）");
 
     // 端口随 DSH 应用重启变化：伴生插件 apply 时重写 bridge.json —— 测试扮演这次重写。
     const newUrl = `http://127.0.0.1:2520${BRIDGE_INJECT_PATH}`;
@@ -656,5 +658,71 @@ test("dsh ⑧ 打断：POST 在跑时 cancel → wake-cancelled 且 dshSessionId
   } finally {
     pending.runner.close();
     fx.cleanup();
+  }
+});
+
+// --- ⑨ ---
+
+test("dsh ⑨ 工作区与权限（2026-12-11 定稿）：wake.json dshBridge 带 workspace/permission → 注入 body 原样带它们（续聊同样带）；不带 → body 带默认 permission: 'danger-full-access' 且无 workspace 键", async () => {
+  // —— 解析：非空字符串才收，缺席/空白 = null（不填默认值，默认值在使用侧补） ——
+  const dir = path.join(os.tmpdir(), `lan-peer-mcp-dsh-ws-${randomUUID()}`);
+  fs.mkdirSync(dir, { recursive: true });
+  try {
+    const file = path.join(dir, "wake.json");
+    const write = (content) => fs.writeFileSync(file, JSON.stringify(content), "utf8");
+    write({ channel: "dsh", dshBridge: { bridgeStateFile: "C:/x/bridge.json", workspace: " C:/ws/dsh ", permission: " workspace-write " } });
+    const spec = readWakeSpecFile(file);
+    assert.equal(spec.dshBridge.workspace, "C:/ws/dsh", "workspace 去首尾空白后原样保留");
+    assert.equal(spec.dshBridge.permission, "workspace-write", "permission 去首尾空白后原样保留");
+    write({ channel: "dsh", dshBridge: { bridgeStateFile: "C:/x/bridge.json", workspace: "   ", permission: "" } });
+    const blank = readWakeSpecFile(file);
+    assert.equal(blank.dshBridge.workspace, null, "空白 workspace 等于没配");
+    assert.equal(blank.dshBridge.permission, null, "空白 permission 等于没配");
+    write({ channel: "dsh", dshBridge: { bridgeStateFile: "C:/x/bridge.json" } });
+    const bare = readWakeSpecFile(file);
+    assert.equal(bare.dshBridge.workspace, null, "缺 workspace → null");
+    assert.equal(bare.dshBridge.permission, null, "缺 permission → null");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // —— 注入：配了就原样进 body；续聊第二条同样带 ——
+  const fx = bridgeFixture();
+  const sessionId = "session-aaaabbba-cccc-dddd-eeee-ffffffff0009";
+  const bridge = fakeBridge({ sessionId });
+  const wsSpec = {
+    ...fx.spec,
+    dshBridge: { bridgeStateFile: fx.spec.dshBridge.bridgeStateFile, workspace: "C:/ws/dsh-workspace", permission: "workspace-write" },
+  };
+  const withBoth = runnerWithBridge({ spec: wsSpec, handler: bridge.handler });
+  try {
+    const first = await withBoth.runner.run({ taskId: "dsh9-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.equal(withBoth.calls[0].body.workspace, "C:/ws/dsh-workspace", "workspace 原样进注入 body");
+    assert.equal(withBoth.calls[0].body.permission, "workspace-write", "permission 原样进注入 body");
+
+    const second = await withBoth.runner.run({ taskId: "dsh9-b", instruction: "第二条" });
+    assert.equal(second.ok, true);
+    assert.equal(withBoth.calls[1].body.sessionId, sessionId, "续聊语义不变：带同一 sessionId");
+    assert.equal(withBoth.calls[1].body.workspace, "C:/ws/dsh-workspace", "续聊同样带 workspace");
+    assert.equal(withBoth.calls[1].body.permission, "workspace-write", "续聊同样带 permission");
+  } finally {
+    withBoth.runner.close();
+    fx.cleanup();
+  }
+
+  // —— 注入：没配 workspace/permission → body 带 permission 默认完全权限，workspace 键缺席 ——
+  const fx2 = bridgeFixture();
+  const bridge2 = fakeBridge({ sessionId });
+  const bare = runnerWithBridge({ spec: fx2.spec, handler: bridge2.handler });
+  try {
+    const outcome = await bare.runner.run({ taskId: "dsh9-c", instruction: "你好" });
+    assert.equal(outcome.ok, true, `${outcome.code} ${outcome.message ?? ""}`);
+    assert.deepEqual(Object.keys(bare.calls[0].body).sort(), ["permission", "prompt"], "没配 workspace → body 无 workspace 键；permission 缺省也带");
+    assert.equal(bare.calls[0].body.permission, "danger-full-access", "wake.json 没配 permission → 默认完全权限（用户定：注入的会话不许被权限挡住）");
+    assert.equal(bare.calls[0].body.permission, DSH_DEFAULT_PERMISSION, "默认值与导出常量同一份");
+  } finally {
+    bare.runner.close();
+    fx2.cleanup();
   }
 });
