@@ -3,7 +3,7 @@
 // stdio JSON-RPC，跨进程真实 HTTP）——离线成员补收「上一阶段已关闭」：
 //   a. a/b 入组并审批；b 的进程随后退出（= 成员当时关着软件），leader 侧它变离线；
 //   b. leader \`wg_stage_close\`：a 走在线广播（delivered:true），b 记 delivered:false，
-//      阶段只落在 leader 的 wg.json.lastClosedStage 上；
+//      阶段落在 leader 的 wg.json.closedStages（0.1.6 起为最近 8 个的有界数组，旧单值字段读入即迁移）；
 //   c. b 用**同一个 stateDir** 重新拉起（= 成员恢复），它一启动就心跳，回包里带回阶段；
 //   d. 打印 b 侧 wg_status.workGroup.lastStage、stages.jsonl 行数与原文、summaryText 落地文件，
 //      并再等两轮心跳证明幂等（仍 1 行）。
@@ -144,9 +144,14 @@ try {
   // (b) leader 收尾：在线广播照旧发给 a，b 记 delivered:false，阶段留在 leader 上。
   const closed = await leader.call("wg_stage_close", { stageName: "阶段一", nextStage: "阶段二" });
   show("leader: wg_stage_close（原文）", closed.text);
-  const remembered = JSON.parse(fs.readFileSync(path.join(leader.stateDir, "wg.json"), "utf8")).lastClosedStage;
+  const wgState = JSON.parse(fs.readFileSync(path.join(leader.stateDir, "wg.json"), "utf8"));
+  // 0.1.6 起 lastClosedStage 单值改为 closedStages 有界数组（最近 8 个）；旧状态文件仍可能带旧字段。
+  const remembered = Array.isArray(wgState.closedStages)
+    ? wgState.closedStages[wgState.closedStages.length - 1]
+    : wgState.lastClosedStage;
   console.log(
-    "leader wg.json lastClosedStage: index=" + remembered.index + " name=" + remembered.name +
+    "leader wg.json closedStages(" + (Array.isArray(wgState.closedStages) ? wgState.closedStages.length : "旧单值") + "): 最新 index=" +
+      remembered.index + " name=" + remembered.name +
       " closedAt=" + remembered.closedAt + " summaryBytes=" + Buffer.byteLength(remembered.summaryText, "utf8"),
   );
   console.log("member-b 此刻的 stages.jsonl: " + (stagesLog(bStateDir) === null ? "不存在（它什么都没收到）" : stagesLog(bStateDir)));

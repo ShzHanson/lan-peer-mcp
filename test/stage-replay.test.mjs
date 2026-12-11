@@ -1,9 +1,12 @@
-// M5.1 离线成员补收「上一阶段已关闭」的验收用例。
-// 通道：leader 把最近一次关闭的阶段记进 wg.json.lastClosedStage → 成员心跳带 sinceStage →
-// 回包只在成员落后时才带 stage → 成员幂等落 stages.jsonl（每阶段最多一行）+ stages/<n>-<slug>.txt。
+// M5.1 离线成员补收「上一阶段已关闭」的验收用例；M5.2 扩成有界数组后补收每一个错过的阶段。
+// 通道：leader 把关闭的阶段记进 wg.json.closedStages（{index,name,closedAt,summaryText}，
+// 保留最近 8 个、满则淘汰最老；旧格式单值 lastClosedStage 读入时无损迁移）→ 成员心跳带
+// sinceStage → 回包 stages 数组带每一个成员没有的阶段（stage 字段保留为最新一个，旧客户端
+// 口径不变）→ 成员逐条幂等落 stages.jsonl（每阶段最多一行）+ stages/<n>-<slug>.txt。
 // 覆盖：① 离线 → 收尾 → 恢复心跳收到阶段（1 行 + lastStage）；② 幂等（再心跳两次仍 1 行）；
 // ③ 已在线（已收到广播）后心跳 → stage:null；④ summaryText 超 4 KB 截断且带标注；
-// ⑤ 老客户端不发 sinceStage（按 0 处理）也能收到。
+// ⑤ 老客户端不发 sinceStage（按 0 处理）也能收到；⑥ 离线期间连关两阶段 → 一次心跳补收两条；
+// ⑦ 数组满 8 条淘汰最老；⑧ 旧格式单值 wg.json 无损迁移进数组。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -17,7 +20,7 @@ import { loadIdentity } from "../lib/identity.mjs";
 import { STAGES_DIR_NAME, STAGES_LOG_FILE_NAME, slugFor } from "../lib/stage-store.mjs";
 import { STAGE_SUMMARY_MAX_BYTES, STAGE_SUMMARY_TRUNCATION_MARK, clampStageSummary } from "../lib/summary.mjs";
 import { createWgRuntime } from "../lib/wg-runtime.mjs";
-import { WG_FILE_NAME } from "../lib/workgroup.mjs";
+import { CLOSED_STAGES_MAX, createWorkGroupStore, WG_FILE_NAME } from "../lib/workgroup.mjs";
 import { createPeerServer } from "../mcp/peer-server.mjs";
 import { callTool } from "../mcp/protocol.mjs";
 
@@ -115,8 +118,10 @@ function summaryFile(node, index, name) {
   return path.join(node.stateDir, STAGES_DIR_NAME, index + "-" + slugFor(name) + ".txt");
 }
 
-function leaderClosedStage(stateDir) {
-  return JSON.parse(fs.readFileSync(path.join(stateDir, WG_FILE_NAME), "utf8")).lastClosedStage ?? null;
+/** M5.2: the leader's remembered closed stages, oldest first; [] when none. */
+function leaderClosedStages(stateDir) {
+  const raw = JSON.parse(fs.readFileSync(path.join(stateDir, WG_FILE_NAME), "utf8"));
+  return Array.isArray(raw.closedStages) ? raw.closedStages : [];
 }
 
 test("① 成员离线 → leader 收尾 → 成员恢复心跳：收到 stage、stages.jsonl 一行、lastStage 正确", async () => {
@@ -133,12 +138,13 @@ test("① 成员离线 → leader 收尾 → 成员恢复心跳：收到 stage�
     assert.equal(closed.delivery[0].code, "offline");
     assert.equal(stageLines(a).length, 0, "离线期间成员什么都没收到");
 
-    // leader 侧记下「最近一次关闭的阶段」
-    const remembered = leaderClosedStage(leader.stateDir);
-    assert.deepEqual(Object.keys(remembered).sort(), ["closedAt", "index", "name", "summaryText"]);
-    assert.equal(remembered.index, 1);
-    assert.equal(remembered.name, "阶段一");
-    assert.equal(remembered.summaryText, closed.summaryText);
+    // leader 侧把这次关闭记进有界数组（目前正好一条）
+    const remembered = leaderClosedStages(leader.stateDir);
+    assert.equal(remembered.length, 1);
+    assert.deepEqual(Object.keys(remembered[0]).sort(), ["closedAt", "index", "name", "summaryText"]);
+    assert.equal(remembered[0].index, 1);
+    assert.equal(remembered[0].name, "阶段一");
+    assert.equal(remembered[0].summaryText, closed.summaryText);
 
     // 成员恢复：一次真实心跳（agent.beat = 生产路径：带 sinceStage、回包落盘）
     const beat = await a.wg.agent.beat();
@@ -253,8 +259,9 @@ test("④ summaryText 超 4 KB 被截断、末尾带标注，磁盘与补发都�
     });
     assert.equal(Buffer.byteLength(stored.summaryText, "utf8") <= STAGE_SUMMARY_MAX_BYTES, true);
     assert.equal(stored.summaryText.endsWith(STAGE_SUMMARY_TRUNCATION_MARK), true);
-    assert.equal(leaderClosedStage(leader.stateDir).summaryText, stored.summaryText);
-    assert.equal(leaderClosedStage(leader.stateDir).summaryText.includes(huge), false);
+    const remembered = leaderClosedStages(leader.stateDir);
+    assert.equal(remembered[remembered.length - 1].summaryText, stored.summaryText);
+    assert.equal(remembered[remembered.length - 1].summaryText.includes(huge), false);
 
     // ④c 补发侧：成员收到的、以及它落盘的 .txt，都是截断后的同一份
     const beat = await a.wg.agent.beat();
@@ -305,5 +312,126 @@ test("⑤ 兼容老客户端：心跳不带 sinceStage（按 0 处理）也能�
   } finally {
     await a.close();
     await leader.close();
+  }
+});
+
+test("⑥ 离线期间连关两阶段：一次心跳补收两条（stages 数组），stage 仍是最新一条，随后不再重发", async () => {
+  const leader = await startNode({ label: "replay-6-leader" });
+  const a = await startNode({ label: "replay-6-a" });
+  try {
+    await group(leader, [a]);
+    backdateMember(leader.stateDir, a.identity.instanceId);
+
+    const first = await tool(leader, "wg_stage_close", { stageName: "阶段一", nextStage: "阶段二" });
+    const second = await tool(leader, "wg_stage_close", { stageName: "阶段二", nextStage: "阶段三" });
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(first.delivery[0].delivered, false);
+    assert.equal(second.delivery[0].delivered, false);
+    assert.deepEqual(leaderClosedStages(leader.stateDir).map((entry) => entry.index), [1, 2]);
+
+    // 离线成员回来：一拍补收全部错过的阶段
+    const beat = await a.wg.agent.beat();
+    assert.equal(beat.ok, true);
+    assert.equal(beat.stages.length, 2, "补收数组里是每一个错过的阶段");
+    assert.deepEqual(beat.stages.map((entry) => entry.index), [1, 2], "数组按阶段先后排序");
+    assert.equal(beat.stages[0].name, "阶段一");
+    assert.equal(beat.stages[0].summaryText, first.summaryText);
+    assert.equal(beat.stages[1].name, "阶段二");
+    assert.equal(beat.stages[1].summaryText, second.summaryText);
+    assert.equal(beat.stage.index, 2, "stage 字段保持旧口径：最新一条");
+    assert.equal(beat.replays.length, 2);
+    assert.equal(beat.replays.every((entry) => entry.appended === true), true);
+    assert.equal(beat.replay.appended, true, "replay 仍指最后一条，M5.1 口径不变");
+
+    // 两条都幂等落盘：两行、两份正文
+    const lines = stageLines(a);
+    assert.equal(lines.length, 2);
+    assert.deepEqual(lines.map((line) => line.index), [1, 2]);
+    assert.equal(fs.readFileSync(summaryFile(a, 1, "阶段一"), "utf8"), first.summaryText);
+    assert.equal(fs.readFileSync(summaryFile(a, 2, "阶段二"), "utf8"), second.summaryText);
+    assert.equal((await tool(a, "wg_status")).workGroup.lastStage.index, 2);
+
+    // 追上之后不再重发
+    const next = await a.wg.agent.beat();
+    assert.equal(next.stage, null);
+    assert.equal(next.stages.length, 0);
+    assert.equal(stageLines(a).length, 2, "已补收的阶段不再写第二行");
+  } finally {
+    await a.close();
+    await leader.close();
+  }
+});
+
+test("⑦ 记忆有界：关到第 9 个开始淘汰最老；同 index 重收原地替换不增行", async () => {
+  const stateDir = tempDir("replay-7-store");
+  try {
+    const store = createWorkGroupStore({ stateDir });
+    store.create({ projectName: "M5.2 有界", instanceId: "leader-12345678", name: "leader" });
+    for (let index = 1; index <= CLOSED_STAGES_MAX + 2; index += 1) {
+      store.setLastClosedStage({ index, name: `阶段${index}`, closedAt: "2026-01-01T00:00:00.000Z", summaryText: `s${index}` });
+    }
+    let stages = store.raw().closedStages;
+    assert.equal(stages.length, CLOSED_STAGES_MAX, "只保留最近 8 个");
+    assert.deepEqual(
+      stages.map((entry) => entry.index),
+      [3, 4, 5, 6, 7, 8, 9, 10],
+      "最老的 1、2 被淘汰",
+    );
+    assert.equal(stages[stages.length - 1].summaryText, "s10");
+
+    // 同一个 index 再次收尾：原地替换，不新增、不越界
+    store.setLastClosedStage({ index: 10, name: "阶段十改", closedAt: "2026-01-02T00:00:00.000Z", summaryText: "s10-v2" });
+    stages = store.raw().closedStages;
+    assert.equal(stages.length, CLOSED_STAGES_MAX);
+    assert.deepEqual(stages.map((entry) => entry.index), [3, 4, 5, 6, 7, 8, 9, 10]);
+    assert.equal(stages[stages.length - 1].name, "阶段十改");
+    assert.equal(stages[stages.length - 1].summaryText, "s10-v2");
+  } finally {
+    removeDir(stateDir);
+  }
+});
+
+test("⑧ 线上兼容：旧格式单值 lastClosedStage 的 wg.json 读入即迁移，下次写入落成数组", async () => {
+  const stateDir = tempDir("replay-8-migrate");
+  try {
+    // 手工放一份 M5.1 旧格式的 leader wg.json（单值 lastClosedStage，无 closedStages）
+    const legacy = {
+      version: 1,
+      workGroupId: "legacy-workgroup-id",
+      projectName: "M5.1 旧格式",
+      role: "leader",
+      leader: { instanceId: "leader-12345678", name: "leader", peerId: null, lastSeenAt: "2026-01-01T00:00:00.000Z" },
+      members: {},
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastClosedStage: {
+        index: 4,
+        name: "旧阶段",
+        closedAt: "2026-01-01T09:30:00.000Z",
+        summaryText: "== stage closed ==\n旧格式的那份正文",
+      },
+    };
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, WG_FILE_NAME), JSON.stringify(legacy, null, 2) + "\n", { mode: 0o600 });
+
+    const store = createWorkGroupStore({ stateDir });
+    const migrated = store.raw();
+    assert.equal(Array.isArray(migrated.closedStages), true, "读入即迁移成数组");
+    assert.equal(migrated.closedStages.length, 1);
+    assert.deepEqual(migrated.closedStages[0], legacy.lastClosedStage, "单值无损进数组（字段原样保留）");
+    assert.equal("lastClosedStage" in migrated, false, "内存视图不再带旧字段");
+
+    // 下一次写入：文件里落的是数组，旧字段消失
+    store.setLastClosedStage({ index: 5, name: "新阶段", closedAt: "2026-01-02T00:00:00.000Z", summaryText: "新正文" });
+    const onDisk = JSON.parse(fs.readFileSync(path.join(stateDir, WG_FILE_NAME), "utf8"));
+    assert.equal("lastClosedStage" in onDisk, false);
+    assert.deepEqual(
+      onDisk.closedStages.map((entry) => entry.index),
+      [4, 5],
+      "迁移进来的旧条目没有被丢掉",
+    );
+    assert.equal(onDisk.closedStages[0].summaryText, legacy.lastClosedStage.summaryText);
+  } finally {
+    removeDir(stateDir);
   }
 });

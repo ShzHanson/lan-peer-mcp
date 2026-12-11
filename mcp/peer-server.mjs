@@ -350,6 +350,7 @@ export function createPeerServer({
     const member = workGroupStore.touch(auth.peerId, { runId: body.runId, wakeModels: body.wakeModels });
     if (!member) return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     // 心跳即"上线"：重启后的第一次心跳就把离线期间排队的任务补发（PLAN §3.2 第 3 条）。
+    const replay = replayableStages(state, body.sinceStage);
     return send(
       res,
       200,
@@ -358,30 +359,39 @@ export function createPeerServer({
         status: memberStatus(member, now()),
         lastSeenAt: member.lastSeenAt,
         tasks: deliverable(auth.peerId),
-        // M5.1: the stage plane rides the same beat. A member that missed wg_stage_close says
+        // M5.1/M5.2: the stage plane rides the same beat. A member that missed wg_stage_close says
         // which stage it already holds (sinceStage, 0 when it has never seen one — that is also
-        // the old-client default) and gets the closed stage back exactly once.
-        stage: replayableStage(state, body.sinceStage),
+        // the old-client default) and gets every closed stage it is missing back exactly once.
+        // `stages` carries ALL missing stages oldest-first (M5.2); `stage` stays the single
+        // newest one so an old client that only reads that field keeps its exact old behavior.
+        stage: replay.stage,
+        stages: replay.stages,
       },
       auth.secret,
     );
   }
 
   /**
-   * M5.1: the last closed stage, but only when the caller is behind it. A member that already has
-   * stage N (it was online for the broadcast, or a previous heartbeat replayed it) sends
-   * sinceStage=N and gets stage:null — the replay never repeats for nothing.
+   * M5.2: every remembered closed stage the caller has not held yet, oldest first. A member that
+   * already has stage N (it was online for the broadcast, or a previous heartbeat replayed it)
+   * sends sinceStage=N and gets nothing — the replay never repeats for nothing; that sinceStage
+   * echo IS the per-(member, stage) delivery record, same mechanism as M5.1.
    */
-  function replayableStage(state, sinceStage) {
-    const closed = state?.lastClosedStage;
-    if (!closed || !Number.isInteger(closed.index)) return null;
+  function replayableStages(state, sinceStage) {
+    const closed = Array.isArray(state?.closedStages) ? state.closedStages : [];
     const known = Number.isInteger(sinceStage) && sinceStage > 0 ? sinceStage : 0;
-    if (known >= closed.index) return null;
+    const missing = closed
+      .filter((stage) => isObject(stage) && Number.isInteger(stage.index) && stage.index > known)
+      .sort((a, b) => a.index - b.index)
+      .map((stage) => ({
+        index: stage.index,
+        name: stage.name,
+        closedAt: typeof stage.closedAt === "string" ? stage.closedAt : null,
+        summaryText: typeof stage.summaryText === "string" ? stage.summaryText : null,
+      }));
     return {
-      index: closed.index,
-      name: closed.name,
-      closedAt: closed.closedAt,
-      summaryText: closed.summaryText,
+      stages: missing,
+      stage: missing.length > 0 ? missing[missing.length - 1] : null,
     };
   }
 
