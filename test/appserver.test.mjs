@@ -235,6 +235,36 @@ async function groupOf(a, b) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * 有界轮询（并行负载加固，2026-12-11）：deadline 内每 stepMs 查一次 predicate，拿到 true 立即
+ * 返回；截止后返回 false —— 调用方继续往下走，让原有断言按事实失败（不吞错、不放宽任何断言）。
+ * 背景：真桩是 spawn 出来的 node 子进程，全量 178 个测试文件并行时冷启动可超 150ms，固定
+ * sleep 后一次性读日志/读状态是盲等 —— ⑪ 曾连续 3 次因「帧还没落日志」挂掉。
+ */
+async function waitFor(predicate, { timeoutMs = 5000, stepMs = 50 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let hit = false;
+    try {
+      hit = (await predicate()) === true;
+    } catch {
+      hit = false;
+    }
+    if (hit) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(stepMs);
+  }
+}
+
+/** 真桩的帧日志（可能尚未创建、也可能正在追加）：读不到按空处理；轮询与断言共用这一个容错读法。 */
+function stubLogLines(logFile) {
+  try {
+    return fs.readFileSync(logFile, "utf8").split("\n").filter((line) => line !== "");
+  } catch {
+    return [];
+  }
+}
+
 test("① 帧配对与通知：响应按 id 配对、通知交给回调、错误响应结构化返回而不抛", async () => {
   const child = fakeAppServer();
   const notifications = [];
@@ -552,7 +582,13 @@ test("⑪ 打断即收手（真桩）：leader 打断后成员发 session/stop�
     await groupOf(a, b);
     const spawned = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "会被打断", instruction: "干很久" });
     const pending = b.wg.waking.tick();
-    await sleep(150);
+    // 等真桩真正到位（runner 手里已有会话 + 桩日志已见 send 帧）再打断 —— 原来的固定 sleep(150)
+    // 是盲等：全量并行下 node 桩冷启动可超 150ms，cancel 会打在会话建起来之前，stopSession 看到
+    // 没有 session 就直接收手，stop 帧永远发不出（真失败会被误判成时序抖动）。有界轮询到位才继续；
+    // 5s 截止后仍没到位就放行，让下面的原断言按事实失败。
+    await waitFor(
+      () => b.wg.waking.stats().hasSession === true && stubLogLines(logFile).some((line) => line.startsWith("session/send")),
+    );
 
     // leader 打断 → 成员本地镜像先记成 interrupted（推送路径同 M3），下一次 tick 收手。
     b.wg.taskStore.merge([{ ...spawned.task, status: "interrupted", interruptReason: "别做了" }]);
@@ -560,8 +596,9 @@ test("⑪ 打断即收手（真桩）：leader 打断后成员发 session/stop�
     const outcome = await pending;
     assert.equal(outcome.ok, false, "被打断的那次返回失败而不是正文");
     assert.equal(b.wg.waking.stats().running, 0);
-    await sleep(150);
-    const logged = fs.readFileSync(logFile, "utf8");
+    // stop 帧经子进程管道落进桩日志同样是异步事实：轮询到落盘为止（5s 截止），不再盲等 150ms。
+    await waitFor(() => stubLogLines(logFile).includes("session/stop"));
+    const logged = stubLogLines(logFile).join("\n");
     assert.equal(logged.includes("session/stop"), true, "打断要发 session/stop，不留孤儿");
     const leaderView = await tool(a, "wg_status");
     assert.equal(leaderView.tasks.byStatus.reported ?? 0, 0, "被打断的任务不该自己复命");
@@ -703,7 +740,11 @@ test("⑯ 打断之后开全新会话：旧回合的事件没有机会漂进下�
     await groupOf(a, b);
     const first = await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "会被打断", instruction: "干很久" });
     const pending = b.wg.waking.tick();
-    await sleep(150);
+    // 同 ⑪ 的加固：等真桩到位（会话在手 + send 已落桩日志）再打断，替代固定 sleep(150) 的盲等
+    // （并行负载下桩冷启动可超 150ms；曾出现过整条用例被 30s 的 session/create 超时拖挂）。
+    await waitFor(
+      () => b.wg.waking.stats().hasSession === true && stubLogLines(logFile).some((line) => line.startsWith("session/send")),
+    );
     b.wg.taskStore.merge([{ ...first.task, status: "interrupted", interruptReason: "别做了" }]);
     await b.wg.waking.tick();
     assert.equal((await pending).code, "wake-cancelled");
@@ -713,7 +754,10 @@ test("⑯ 打断之后开全新会话：旧回合的事件没有机会漂进下�
     await tool(a, "wg_spawn", { peerId: b.identity.instanceId, title: "第二条", instruction: "第二条" });
     const second = await b.wg.waking.tick();
     assert.equal(second.ok, true, "新任务在全新会话上正常复命");
-    const lines = fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean);
+    // 打断路径的 stop 帧是 cancel 时异步发出的（fire-and-forget，不挡 cancel 的返回）：新会话
+    // 可能先于旧帧落日志复命完 —— 轮询到 stop 落盘再读（5s 截止），不靠运气。
+    await waitFor(() => stubLogLines(logFile).includes("session/stop"));
+    const lines = stubLogLines(logFile);
     assert.equal(lines.filter((line) => line === "session/create").length, 2, "打断后要开第二条会话");
     assert.equal(lines.includes("session/stop"), true, "旧会话被 stop 过，不留服务端孤儿回合");
     const view = await tool(a, "wg_status");
