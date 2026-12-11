@@ -19,7 +19,8 @@
     "lib",
     "README.md",
     "INSTALL.md",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "dsh-bridge"
   ],
   "scripts": {
     "test": "node --test"
