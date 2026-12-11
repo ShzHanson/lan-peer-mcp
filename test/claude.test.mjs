@@ -5,7 +5,7 @@
 // 与 --name、异常收尾一律丢弃会话（bad-output / 超时 / cancel 之后下一条任务重新 --bg 开新会话）、
 // 白名单模型的 --model 映射（resume 路径；bg launcher 不挑模型）、attempted 语义、hasSession 视图、
 // 被 Desktop 污染的 env（ANTHROPIC_* / CLAUDE_CODE_* / CLAUDE_CONFIG_DIR）在 claude 通道整批剥掉
-// （CONFIG_DIR 回填共享真目录）而 cli 通道照旧。
+// （CONFIG_DIR 剥除后不回填——设了就把配置根迁走）而 cli 通道照旧。
 //
 // P2 新增（bg ①-⑦）：首条任务走 `--bg` launcher + 轮询 `agents --json` + transcript 取回答 +
 // `stop` 收尾；done 后第二条任务走 `-p --resume`；blocked / 超时 / cancel / 条目消失的收尾；
@@ -610,10 +610,12 @@ test("claude ⑨ 对照（cli 通道）：同样被污染的 env 时 ANTHROPIC_*
 // 自己的私有管理目录）与一批 CLAUDE_CODE_* 功能性标记；headless claude 的子进程继承后读不到
 // ~/.claude 里的凭据、登录态与 settings.json env 块，直接 `Not logged in`。实测：干净 env 下
 // `claude auth status` → loggedIn:true；`CLAUDE_CONFIG_DIR=<空目录> claude auth status` →
-// loggedIn:false，复现完全吻合。修法：剥 CLAUDE_CODE_* 前缀；剥 CLAUDE_CONFIG_DIR 后显式回填
-// <homedir>/.claude，凭据与登录态永远从共享真配置目录读。
+// loggedIn:false，复现完全吻合。修法：剥 CLAUDE_CODE_* 前缀；剥 CLAUDE_CONFIG_DIR 且**不回填**
+// ——该变量一旦被设置（哪怕指回 <homedir>/.claude 本身），claude 就把整个配置根迁到那个目录
+// （~/.claude.json → <该目录>/.claude.json，不存在 → 全新状态 → 未信任、未登录），上一轮
+// "钉死回填"真机复测即踩此坑；剥掉后走默认解析，与干净终端直跑一致。
 
-test("claude ⑩ 双重污染：CLAUDE_CONFIG_DIR 回填 homedir/.claude，CLAUDE_CODE_* 与 ANTHROPIC_* 整批剥掉，隔离照旧", async () => {
+test("claude ⑩ 双重污染：CLAUDE_CONFIG_DIR 剥除后不回填（子 env 无任何该键），CLAUDE_CODE_* 与 ANTHROPIC_* 整批剥掉，隔离照旧", async () => {
   const seedSession = "bbbb0008-1111-2222-3333-444444444444";
   const { runner, calls, root, cleanup } = runnerWithChildren({
     spec: {
@@ -638,10 +640,10 @@ test("claude ⑩ 双重污染：CLAUDE_CONFIG_DIR 回填 homedir/.claude，CLAUD
     assert.equal((await runner.run({ taskId: "c10-a", instruction: "你好" })).ok, true);
     assert.equal(calls.length, 3);
     const childEnv = calls[0].options.env;
-    assert.equal(
-      childEnv.CLAUDE_CONFIG_DIR,
-      path.join(os.homedir(), ".claude"),
-      "Desktop 注入的私有目录被剥掉，回填为共享真配置目录",
+    assert.deepEqual(
+      Object.keys(childEnv).filter((key) => /^claude_config_dir$/i.test(key)),
+      [],
+      "子 env 不存在任何 CLAUDE_CONFIG_DIR 键（大小写不敏感）：剥除后不回填，让 claude 走默认解析",
     );
     for (const key of Object.keys(childEnv)) {
       assert.ok(!/^claude_code_/i.test(key), `子 env 不得残留任何 CLAUDE_CODE_* 键（发现 ${key}）`);
@@ -660,7 +662,7 @@ test("claude ⑩ 双重污染：CLAUDE_CONFIG_DIR 回填 homedir/.claude，CLAUD
   }
 });
 
-test("claude ⑪ 大小写变体：小写 claude_config_dir 同样剥掉并回填（与 /^anthropic_/i 同款健壮性）", async () => {
+test("claude ⑪ 大小写变体：小写 claude_config_dir 同样剥干净（不残留、不回填，与 /^anthropic_/i 同款健壮性）", async () => {
   const seedSession = "bbbb0009-1111-2222-3333-444444444444";
   const { runner, calls, root, cleanup } = runnerWithChildren({
     spec: {
@@ -679,14 +681,42 @@ test("claude ⑪ 大小写变体：小写 claude_config_dir 同样剥掉并回�
     assert.equal((await runner.run({ taskId: "c11-a", instruction: "你好" })).ok, true);
     assert.equal(calls.length, 3);
     const childEnv = calls[0].options.env;
-    assert.equal(childEnv.CLAUDE_CONFIG_DIR, path.join(os.homedir(), ".claude"), "小写注入同样被剥，回填共享真配置目录");
+    assert.equal(childEnv.CLAUDE_CONFIG_DIR, undefined, "小写注入同样被剥：不残留、不回填");
     assert.deepEqual(
       Object.keys(childEnv).filter((key) => /^claude_config_dir$/i.test(key)),
-      ["CLAUDE_CONFIG_DIR"],
-      "只剩回填的规范键，大小写变体不残留",
+      [],
+      "子 env 不存在任何 CLAUDE_CONFIG_DIR 键（大小写不敏感）",
     );
     assert.equal(childEnv.HOME, "/keep", "无关键原样保留");
     assert.equal(childEnv[WAKE_DEPTH_ENV], "1");
+  } finally {
+    runner.close();
+    cleanup();
+  }
+});
+
+test("claude ⑫ 干净 env（无任何相关键）：子 env 同样不含 CLAUDE_CONFIG_DIR——默认解析零干预", async () => {
+  const seedSession = "bbbb0010-1111-2222-3333-444444444444";
+  const { runner, calls, root, cleanup } = runnerWithChildren({
+    spec: { ...CLAUDE_SPEC, stateDir: "/fake/state", env: { HOME: "/keep" } },
+    children: [
+      () => fakeChild({ stdout: bgLine("bbbb0010") }),
+      () => fakeChild({ stdout: agentsFrame([{ id: "bbbb0010", state: "done", sessionId: seedSession }]) }),
+      () => fakeChild({}),
+    ],
+  });
+  writeTranscript(root, seedSession, [assistantLine("回答")]);
+  try {
+    assert.equal((await runner.run({ taskId: "c12-a", instruction: "你好" })).ok, true);
+    assert.equal(calls.length, 3);
+    const childEnv = calls[0].options.env;
+    assert.deepEqual(
+      Object.keys(childEnv).filter((key) => /^claude_config_dir$/i.test(key)),
+      [],
+      "干净 env 也不注入 CLAUDE_CONFIG_DIR：登录态与信任记录都在默认解析处",
+    );
+    assert.equal(childEnv.HOME, "/keep", "无关键原样保留");
+    assert.equal(childEnv[WAKE_DEPTH_ENV], "1", "防递归标记照旧");
   } finally {
     runner.close();
     cleanup();
