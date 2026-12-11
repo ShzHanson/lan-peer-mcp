@@ -69,6 +69,18 @@ function toolNamed(registered, toolName) {
   return tool;
 }
 
+/** TCP connect probe: true = something is listening on that port. */
+function probe(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: "127.0.0.1" });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+  });
+}
+
 test("① apply registers exactly the MCP tool table, in the DSH tool shape", async () => {
   const stateDir = tempStateDir("names");
   const { ctx, registered, disposers } = fakeCtx();
@@ -213,6 +225,40 @@ test("⑤ the instance's own close() stops the heartbeat timer and clears the tr
     assert.equal(instance.status().transport.listening, false);
     assert.equal(instance.status().transport.reason, "closed");
   } finally {
+    removeDir(stateDir);
+  }
+});
+
+test("⑥ the DSH face's panel port is OS-assigned: wg_panel listens on a port that is not 7780", async () => {
+  const stateDir = tempStateDir("panel");
+  const { ctx, registered, disposers } = fakeCtx();
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir });
+    const panel = toolNamed(registered, "wg_panel");
+
+    // The plugin must not grab the ZCode face's default panel port (7780): two clients running
+    // at once would silently fight over one panel. panelPort: 0 lets the OS pick, so wg_panel
+    // reports the real bound port and the plugin never yields to the other face.
+    const view = JSON.parse((await panel.execute({})).text);
+    assert.equal(view.ok, true);
+    assert.equal(view.listening, true, "the DSH panel must be up, not silently yielding to 7780");
+    assert.equal(Number.isInteger(view.port), true);
+    assert.equal(view.port > 0, true, "wg_panel reports the actual bound port, not the 0 request");
+    assert.notEqual(view.port, 7780, "the DSH panel must never collide with the ZCode face's default");
+    assert.equal(typeof view.urlPath, "string");
+    assert.match(view.urlPath, /^\/\?token=/);
+
+    // The reported port is genuinely bound: a TCP connect to it is accepted.
+    assert.equal(await probe(view.port), true, "something really listens on the reported panel port");
+
+    // The plugin's single disposer tears the panel down with everything else (same pattern as ③).
+    assert.equal(disposers.length, 1);
+    await disposers[0]();
+    const after = JSON.parse((await panel.execute({})).text);
+    assert.equal(after.ok, false);
+    assert.equal(after.reason, "closed");
+  } finally {
+    for (const dispose of disposers) await dispose();
     removeDir(stateDir);
   }
 });
