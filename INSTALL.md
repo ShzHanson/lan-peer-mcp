@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.2.0-alpha`（M0–M13，309 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话均已实装）。
+> 状态：`0.2.0-alpha`（M0–M13，316 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话均已实装）。
 
 ## 0. 前置
 

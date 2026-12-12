@@ -420,6 +420,8 @@ B(需要)          leader                     A(持有)
 
 **验收**：旧用例零改动全绿；`test/multi-group.test.mjs`、`test/multi-group-tools.test.mjs`、`test/multi-process.test.mjs`、`test/wake-lease.test.mjs`、`test/pair-code-shared.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」，外加一段 **ZCode 式多进程**：A 的状态目录由两个进程共用，非拥有者那个进程入组、发配对码，几秒内 leader 侧看到 A 在线、新成员凭那个码配对成功，拥有者退出后另一个进程接管端口；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
 
+**验收结果（2026-12-12）**：全量 316 条 / 315 pass / 1 skipped（main 上原有的 234 条零改动，只有钦定名单同步）；`scripts/m13-multi-group.mjs` 13 步全过（连跑多次）；`scripts/m13-compat-check.mjs` `COMPAT OK`——过程中它抓出了 `lastDisbanded` 的兼容差异（第 13 条），修到不改允许清单也通过。已合回 main（合并提交 `1cabbcd`）、升版 `0.2.0-alpha`、已部署到 `C:\tools\lan-peer-mcp`。真机验收待用户重启 ZCode 与 DSH，步骤写在 HANDOVER 的 M13 小节。
+
 ## 7. 风险与未决
 
 1. **A2 的能力落差**（用户已认可）：非 DSH 的 agent 上「拉起」只能排队通知 —— 产品口径差异，须写进工具描述。

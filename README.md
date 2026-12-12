@@ -153,4 +153,4 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 - M13：这两本账与 stages/downloads/唤醒台账一样都是**组级**文件，按槽位落盘——`primary` 槽位就是状态目录本身（路径与从前逐字一致），其余槽位在 `<stateDir>/groups/g-<n>/`。
 - M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳）。这些都只有哈希/pid/端口，没有新的密钥落盘。
 
-测试：`node --test`（全量 309 条 / 308 pass / 1 skipped，2026-12-12 口径）。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。
+测试：`node --test`（全量 316 条 / 315 pass / 1 skipped，2026-12-12 口径）。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。

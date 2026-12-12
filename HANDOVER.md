@@ -2,10 +2,10 @@
 
 > **全局要求 1：及时更新本文件。** 任何实质性改动（修缺陷、加功能、改约定、发现新坑）完成后必须立即更新本文件的对应章节，让任何 agent 随时都能凭这一份文件接手——不要攒到收尾再写。
 
-> **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
+> **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理完成**（专用类型 `coder` / `coder-flash`，走 Coding Plan 的 glm-5.3-flash；通用 `Explore` / `general-purpose` 不在该额度上），主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准），并写明并行的其它子代理正在改哪些文件（不要碰）；验收由主 agent 自己跑 `node --test` 并核对汇报，不只看子代理的结论。
 
-> 状态：**M0–M12 全部完成 · 运期三期已交付（面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊）· 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · main 上 `node --test` **234 条（233 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **23 个**（M13 合入后 25 个）
-> 版本 `0.1.9-alpha`（部署在 `C:\tools\lan-peer-mcp`，ZCode 用；DSH 侧 junction 直连本仓库）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。**进行中：M13 单实例多组多会话**（代码在 worktree `D:\DS-Harness\lan-peer-mcp-m13`、分支 `m13-multi-group`，见下文 M13 小节的「进度」）。
+> 状态：**M0–M12 全部完成 · 运期三期已交付 · M13 单实例多组多会话已实现并部署（真机验收待用户重启 ZCode 与 DSH）· 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · `node --test` **316 条（315 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **25 个**
+> 版本 `0.2.0-alpha`（已部署 `C:\tools\lan-peer-mcp`，ZCode 用；DSH 侧 junction 直连本仓库）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。**待办：M13 真机验收**（步骤见下文 M13 小节末）。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -20,9 +20,9 @@
 
 **核心只有一处**：`lib/instance.mjs` —— 身份 / 消息库 / 工作组运行时 / peer HTTP / 心跳。两个适配器都只是壳。
 
-**进行中：M13 单实例多组多会话**（用户授权「调查后自主决策」；设计与进度见下文 M13 小节、PLAN §6.7）。代码在隔离 worktree 里做，**主工作树必须停在可用版本**（DSH 的 junction 直连它）。真机验收需要重启 ZCode / DSH——用户不在时主 agent 不能重启（重启 ZCode 会终止本会话），留待用户回来。
+**待办：M13 真机验收**（代码已合回 main 并部署为 `0.2.0-alpha`；步骤见下文 M13 小节末）。它需要重启 ZCode / DSH——用户不在时主 agent 不能重启（重启 ZCode 会终止本会话），所以留待用户回来。另一条铁律：**主工作树必须停在可用版本**（DSH 的 junction 直连它），大改动在隔离 worktree 里做、全绿再合回。
 
-**最新一条腿**：`M8` 成员侧唤醒器（2026-12-09）——任务到达即起子进程跑客户端 CLI（ZCode `-p --json`），取 `response` 自动复命，成员侧不再需要人先说话。开关/护栏/已知边界见 `PLAN.md` §6.2，真联调脚本 `scripts/m8-wake-e2e.mjs`。
+**五条唤醒通道**（成员侧任务到达即起会话、取回复自动复命）：ZCode `cli`（M8）与 `appserver`（M9）、Claude（M11）、generic、DSH 会话注入（M12）。`0.2.0` 起按槽位各自一份、每槽位同一时刻只有一个进程当唤醒者。细节见 `PLAN.md` §6.2 / §6.3 / §6.6 与下文各里程碑。
 
 **外部状态**：远端已全部同步（github 时段性抽风，以 `git status -sb` 的 ahead 数为准）。
 
@@ -30,9 +30,11 @@
 
 ```
 cd D:\DS-Harness\lan-peer-mcp
-node --test                # 全量（main 234 条；worktree 的 M13 分支更多，以该分支 HANDOVER 进度为准）
+node --test                # 全量（316 条）
 node mcp/server.mjs        # 直接起 MCP stdio 进程，手灌 JSON-RPC 帧调试
 node scripts/m6-org-ops.mjs   # 三进程真联调：建组→退出→移交→解散
+node scripts/m13-multi-group.mjs   # M13 真实多进程 e2e（13 步，约 20 秒）
+node scripts/m13-compat-check.mjs  # 用现网状态目录的副本做新旧代码对比（从不写真实目录）
 ```
 
 多进程联调必须给不同端口与状态目录（否则两个实例会共用一个 `instanceId`，在工作组里变成同一个人）：
@@ -186,32 +188,51 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - **②换工作区新建、换回续旧**（无需任何复位手段）：wake.json 切到 `D:/DS-Harness` → 探针 A 新建会话 `4f58c454`（该工作区 440→441，默认工作区 5 条不动），台账两条并存；切回默认 → 探针 B **续回 `23b8c711`**（默认工作区仍 5 条，记录里第三个 rpcId `…149616`），模型复述出了重启后那一棒的问答。
   - 测后 wake.json 已恢复默认（无 workspace 键）。台账文件：`~/.lan-peer-mcp-dsh/dsh-session-ledger.json`。
 
-### M13 · 单实例多组多会话（2026-12-12 立项，进行中）
+### M13 · 单实例多组多会话（2026-12-12 立项并完成；0.2.0-alpha 已合回 main 并部署，真机验收待用户重启 ZCode 与 DSH）
 
 **用户目标**：一个实例（一个 lan-peer-mcp 进程）同时属于多个组、服务多个会话，各会话所在的组与身份（角色）可以不同。例：ZCode 领导的组里 DSH 当成员，同时 DSH 领导的另一个组里 ZCode 当成员。**用户离开，授权「调查后自主决策，尽可能实现目标」**（主 agent 仍只构思/安排/验收，代码由子代理写）。
 
-- **现状约束**：工具调用无会话维度（两个入口都走 `callTool(name, args)` + 进程级全局上下文）；状态按实例一份（身份 `state.json`、配对表 `peers.json` 按实例；组/任务/资源/阶段/唤醒逻辑上属于组但也只有一份）。DSH 插件一个进程一个实例、`wg_*` 按名注册，同进程装两个实例会重名。
-- **调查结论（2026-12-12，详见 PLAN §6.7）**：①**ZCode 每个聊天会话各起一个服务进程**，全部共用同一个状态目录，只有最先绑上端口的进程拥有传输端口/面板/成员心跳循环（探针实测：新建会话 → `server.mjs` 进程 1→2，创建时刻=会话创建时刻；子代理不另起进程）——所以 ZCode 的「单实例多会话」现实是「多进程共享一份状态」，组选择靠显式 `group` 或进程内粘性默认。②**唤醒循环没有单写者保护**：任何读到同一状态目录、唤醒已启用、角色为 member 的进程都会挑任务唤醒；至今没出事是因为 ZCode 侧一直是 leader——M13 必须带「每组一个唤醒者」的租约。③**DSH 调工具时会传调用方会话**：`@deepseek-ai/dsh-tools` 调已注册工具的写法是 `tool.execute(exec.arguments, exec)`（`app.asar!/dsh/node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js:477`，0.2.2-rc.5；0.1.5-rc.3 备份同句），第二参 `exec.agent.id` 即调用方会话 id（`Agent.id: SessionId`；registry 强制 `agent.id === session.id`）。插件侧写法 `async execute(args, exec) { const sid = exec?.agent?.id; }`。这是静态读码结论，**未做运行时验证**——真机验收时要实测一次。⚠️ 老插件 `lan-peers/lib/tools.mjs:900` 写的是 `exec?.agent?.sessionId`，当前版 Agent 上没有这个字段（只有 `id`），它的 `self-session` 检查在当前版 DSH 上实际失效——老插件只读不改，仅告知用户。另查到：cordis 的 patch 按 `id` 路由、不按 `name` 去重，同一插件以不同 id 加载两次机制上可行（无先例，未实验）。④`/v1/pair` 对已配对的对端是轮换密钥而不是拒绝，同一对节点可再配对（互为 leader 可行），但响应的 `workGroupId` 要改成「配对码所属的组」。
-- **设计定稿：PLAN §6.7**（组合层多组、不重写单组运行时；平铺目录 = `primary` 槽位零迁移，其余槽位 `<stateDir>/groups/g-<n>/`；`group` 选择器；调用域级当前组；建组/入组走空槽；传输层按组路由；配对码带组；唤醒租约；唤醒契约带组）。**分波**：A1 核心组合层 → A2 工具面 → A3 唤醒 → B DSH 会话域（视调查①）→ C 面板/文档/e2e/兼容检查。
-- **进度（2026-12-12 18:15；代码在 worktree 分支 `m13-multi-group`，尚未合回 main；main 仍是 234 条的 0.1.9-alpha）**
-  - **第一波已交付并验收**（全量 266 条 / 265 pass / 1 skipped，主 agent 复跑确认）：
-    - A1 核心组合层：`lib/group-registry.mjs`（新：槽位登记表、选择器 `resolve`、按调用域的当前组、`sync()` 重扫、`acquireEmpty()`、`list()`/`view()`/`use()`/`memberSlot()`）；`lib/instance.mjs`（`routeTool` / `routedCall` / `ctxFor(runtime, scopeKey)`、`context().groups` 契约、`panelState(panelQuery)`、`callTool(name, args, scope)`）；`mcp/peer-server.mjs`（可选 `groups` 解析器、带 `workGroupId` 的路由按组找、不命中回 `workgroup-mismatch`、`/v1/pair` 回配对码所属的组；旧「一袋子 store」签名保留）；`lib/pair-store.mjs`（`issue({ ttl, workGroupId })`）；`lib/wg-runtime.mjs`（可选 `shared`，不传时逐字同旧）。
-    - A2 工具面：19 个工具共用可选 `group` 入参；新工具 `wg_groups`（无参）/ `wg_use { group }`；工具数 23→25；错误码 `unknown-group` / `ambiguous-group`；`wg_status` 仅多组时追加顶层 `groups` / `current`。
-    - B DSH 面：`callerSessionId(exec)` 取 `exec.agent.id`（回落 `exec.agent.session.id`）作为 `{ session }` 调用域；取不到则 `default`。
-  - **A1 验收时核出的六个洞**（第一个已修，其余追加为 PLAN §6.7 设计第 12 条）：①`activateSlot` 无条件起心跳 → 已修：仅端口拥有者进程起循环（+2 条用例 → 268 条，已验收）；②拥有者只在工具调用时才重扫槽位，而它可能长期不调工具 → 追加「拥有者定时重扫」；③工具门 `transportGate` 按「本进程是否持有端口」判 → ZCode 里除第一个会话外都建不了组/请不了人 → 追加「同实例标记 `transport-owner.json` + **实例级**可达性视图（`heldBy:"another-process"`）」；④拥有者进程退出后没人再绑端口（ZCode 重启撞上未退净的旧进程会永久 `transport-unavailable`，老毛病）→ 追加「端口/面板接管」；⑤**配对码只在签发进程的内存里**，而 `/v1/pair` 全落在拥有者进程 → 兄弟会话发的码必被拒（main 上即如此）→ 追加「盘上哈希记录 `pair-code.json`，明文照旧不落盘」；⑥**心跳循环只在实例启动时起，却在退出/解散/移交时被停**（`lib/wg-runtime.mjs` 三处 `agent.stop()`，全仓库只有 `lib/instance.mjs` 调 `agent.start()`）→ 移交领导权后旧 leader 降为成员却再不心跳、退出后同进程再入组不心跳（main 上即有的潜伏缺陷，既有用例没覆盖「移交之后」）→ 追加「拥有者循环自愈 `ensureOwnerLoops()`：拥有端口的进程每次重扫后对在组运行时没在跑就起（`start()` 幂等、tick 按角色收手）」，并入 A1b。
-  - **其余各波均已交付并验收**（主 agent 逐个读实现 + 单跑用例；当前工作区全量 **307 条 / 306 pass / 0 fail / 1 skipped**）：
-    - A3 唤醒租约：`<槽位目录>/wake-lease.json { pid, at }`，挑出活之后才碰、写后回读确认、空闲拍零 IO，可注入 `leasePid` / `leaseAlive` / `leaseRenewMs` / `leaseStaleMs`；多组时唤醒指令末尾追加【多组提示】（`multiGroup` 由登记表接线，单组文本逐字不变）。`test/wake-lease.test.mjs` 9 条，含**真实多进程**用例（leader + 两个共用成员目录的成员进程 → 只唤醒一次）。
-    - A1b 多进程补洞（上列②③④⑥）：`endpointView()` 实例级视图（喂 `ctx.self` 与各运行时）、`transport-owner.json` / `panel-owner.json`（只写不删）、`startSlotScanTimer`（`slotScanMs`=3000）、`takeoverTick`（`transportRetryMs`=5000）、`ensureOwnerLoops`、`panelActions(selector)`、`close()` 先等在飞的接管拍落定。`test/multi-process.test.mjs` 12 条。
-    - D 配对码跨进程（上列⑤）：`pair-code.json { version, tokenHash, issuedAt, expiresAt, workGroupId }`；`redeem` = 烧录否决 → 盘上记录 → 无记录才走原内存路径；`issue` 写盘尽力而为。`test/pair-code-shared.test.mjs` 8 条。
-    - C1 面板：`/state?group=` 转发（无参数仍零参数调用）、写端点 `actions(selector)`、页头服务端渲染的组切换块（全部转义、令牌不内嵌）、页面轮询与写请求跟随所选组、解散确认 = 所选组的名字。`test/panel.test.mjs` +5（共 17）。
-    - R 租约加固：续期先认主再重写并回读确认（防两个进程各唤醒一次）；JSON 损坏的租约按无租约接管；`wg_transfer_leader` 不再 `agent.stop()`。wake-lease +4、org-ops +1。
-  - **分支上的提交**（临时索引构造、每笔在临时工作树里检出后全量验绿）：`67e4e7f` 第一波 A1+A2+B（268 条）→ `6aac84d` A3（277）→ `73db35b` D（285）→ `e204866` A1b+C1 → `2ec0cf2` R。A1 与 A2 的用例互为前提、A1b 与 C1 亦然，所以各自并为一笔，保证每笔提交自身全绿。
-  - **进行中**：C2a（README / INSTALL、7 个「无参」工具描述润色、`package.json` 升 `0.2.0-alpha`、`lib/instance.mjs` 一处注释）；C2b（`scripts/m13-multi-group.mjs` 真实多进程 e2e、`scripts/m13-compat-check.mjs` 真实状态目录副本兼容检查）。
-  - **之后**：末笔提交 → 合回 main（main 上只有 4 笔纯文档提交，代码无冲突）→ 推送 → `npm pack` 部署 `C:\tools\lan-peer-mcp`（内容级验证、旧版备份）→ 真机验收（需用户重启 ZCode 与 DSH）。
-  - **接手须知**：①各波定稿版快照在 `/tmp/m13-snap/{a1,a3,d,a1b,c1,r}/`（= `C:\Users\user\AppData\Local\Temp\m13-snap\…`），构造提交的脚本 `/tmp/m13-snap/build-1-3.sh`、`build-4-5.sh`——手法是临时索引（`GIT_INDEX_FILE` + `git hash-object -w --path` + `git update-index --cacheinfo` + `git write-tree` + `git commit-tree` + `git update-ref`），**全程不动工作区**（子代理在跑时更不能动）；每笔提交用 `git worktree add --detach` 到临时目录跑全量验绿后再移除。②兼容检查脚本必须**先屏蔽全部出站网络与子进程**再起实例：真实 DSH 成员状态目录的副本会去拉现网 leader 的队列，可能触发真实注入。
+- **结果（2026-12-12 18:50）**：一个实例（一个状态目录 + 一个身份 + 一个传输端口）可以同时属于多个工作组、各组角色可以不同；每个调用会话各有自己的「当前组」。已合回 main（合并提交 `1cabbcd`，分支 `m13-multi-group` 上八笔提交 `67e4e7f` … `7054652`，每笔单独检出跑过全量）、升版 **`0.2.0-alpha`**、已推送、已部署到 `C:\tools\lan-peer-mcp`（旧版 0.1.9-alpha 备份在 `C:\tools\lan-peer-mcp.bak-20261212T185018`）。**全量 316 条 / 315 pass / 0 fail / 1 skipped**——main 上既有的 234 条一字未动，只有「钦定名单」同步（工具数 23→25、`TOOL_ERROR_CODES` 追加 `unknown-group` / `ambiguous-group`、`wg_status` 入参 schema 加可选 `group`）。真实多进程 e2e 13 步全过；拿两个现网状态目录的副本做新旧代码对比，`wg_status` / `wg_tasks` / `wg_summary` 逐项相同。**真机验收尚未做**（需要用户重启 ZCode 与 DSH），步骤见本节末。
+- **立项时的约束**：工具调用无会话维度（两个入口都走 `callTool(name, args)` + 进程级全局上下文）；状态按实例一份。DSH 插件一个进程一个实例、`wg_*` 按名注册，同进程装两个实例会重名。
+- **调查结论（2026-12-12，详见 PLAN §6.7）**：①**ZCode 每个聊天会话各起一个服务进程**，全部共用同一个状态目录，只有最先绑上端口的进程拥有传输端口/面板/成员心跳循环（探针实测：新建会话 → `server.mjs` 进程 1→2，创建时刻=会话创建时刻；子代理不另起进程）——所以 ZCode 的「单实例多会话」现实是「多进程共享一份状态」，组选择靠显式 `group` 或调用域内的粘性默认。②**唤醒循环没有单写者保护**：任何读到同一状态目录、唤醒已启用、角色为 member 的进程都会挑任务唤醒；至今没出事是因为 ZCode 侧一直是 leader——M13 带「每槽位一个唤醒者」的租约。③**DSH 调工具时会传调用方会话**：`@deepseek-ai/dsh-tools` 调已注册工具的写法是 `tool.execute(exec.arguments, exec)`（`app.asar!/dsh/node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js:477`，0.2.2-rc.5；0.1.5-rc.3 备份同句），第二参 `exec.agent.id` 即调用方会话 id（`Agent.id: SessionId`；registry 强制 `agent.id === session.id`）。这是静态读码结论，**未做运行时验证**——真机验收第 4 步实测。⚠️ 老插件 `lan-peers/lib/tools.mjs:900` 写的是 `exec?.agent?.sessionId`，当前版 Agent 上没有这个字段，它的 `self-session` 检查在当前版 DSH 上实际失效——老插件只读不改，仅告知用户。④`/v1/pair` 对已配对的对端是轮换密钥而不是拒绝，同一对节点可再配对（互为 leader 可行）。
+- **设计定稿：PLAN §6.7**（组合层多组、不重写单组运行时），含验收中追加的第 12 条（ZCode 多进程补洞）与第 13 条（两处偏离由工具抓出、改回设计）。
+- **落地内容（按主题）**
+  - **槽位登记表** `lib/group-registry.mjs`（新）：平铺状态目录 = `primary` 槽位（**老安装零迁移**），其余槽位 `<stateDir>/groups/g-<n>/`，空槽复用。选择器 = 完整 `workGroupId` / 唯一前缀（≥4 字符）/ 唯一组名 / 槽位键（`primary` / `g-<n>`）。当前组按调用域记（`default` 或 `session:<id>`）；`sync()` 每次工具调用前、以及拥有端口的进程每 3 秒重扫一次。
+  - **实例路由** `lib/instance.mjs`：`routeTool` / `routedCall` / `ctxFor(runtime, scopeKey)`、`callTool(name, args, scope)`；`context().groups` 契约 `{ multi, current, list(), use(selector), view(selector), memberSlot(workGroupId) }`。`wg_create` / `wg_join` 走空槽；`wg_create` 的幂等只看调用域当前组（本实例领导且同名 → 原样返回）。
+  - **工具面** `mcp/protocol.mjs`：19 个工具带可选 `group`；新工具 `wg_groups`（无参）/ `wg_use { group }`，工具数 25；`wg_status` **仅在多组时**在顶层追加 `groups` / `current`（单组、未建组的载荷与从前逐字一致）；原先写「无参」的 7 个工具描述已说明 `group`。
+  - **传输层** `mcp/peer-server.mjs`：可选 `groups` 解析器，带 `workGroupId` 的路由先找到组（不命中回 `workgroup-mismatch`），`/v1/pair` 回配对码所属的组，成员侧解散通知记到该组所在的槽位；旧「一袋子 store」签名保留。
+  - **DSH 面** `lib/dsh-plugin.mjs`：`callerSessionId(exec)` 取 `exec.agent.id`（回落 `exec.agent.session.id`）作调用域 → 每个 DSH 会话各有自己的当前组；取不到则回落 `default`。
+  - **ZCode 多进程**（PLAN §6.7 第 12 条）：拥有端口的进程写 `transport-owner.json`（只写不删）。没抢到端口的进程若读到「同实例的活进程持有」→ 工具门与状态按**实例级**回答（`transport.listening:true` + `heldBy:"another-process"`），`wg_create` / `wg_invite` / `wg_invite_code` 照常可用；否则维持 `EADDRINUSE` + `transport-unavailable`（占口的是别的状态目录的实例）。拥有者每 3 秒重扫槽位并自愈心跳循环；拥有者进程退出后同实例其它进程每 5 秒重试绑定、谁绑上谁接管（面板同理，`panel-owner.json`）；非拥有者会话里 `wg_panel` 回持有者的面板地址。顺带修掉的老毛病：ZCode 重启时新进程撞上还没退净的旧进程 → 永久 `transport-unavailable`。
+  - **配对码跨进程**：活码的哈希记录落 `<stateDir>/pair-code.json`（0600，**明文码永不落盘**）；`redeem` = 烧录否决 → 盘上记录 → 无记录才走原内存路径。修掉「第二个会话发的码必被拒」。
+  - **唤醒按槽位**：每个成员槽位有自己的唤醒运行器与 dsh 会话台账；槽位目录下有 `wake.json` 就用它，否则继承根目录那份。每槽位一个唤醒者租约 `<槽位目录>/wake-lease.json { pid, at }`（挑出活之后才碰、写后回读确认、续期先认主、损坏按无租约接管、IO 失败不挡唤醒、空闲拍零 IO）。多组时唤醒指令末尾追加【多组提示】：`wg_tasks` / `wg_report` 必须带 `group`。
+  - **修掉的既有潜伏缺陷**：`wg_transfer_leader` 之后旧 leader 降为成员却再不心跳（6 秒后被新 leader 判离线）；退出后同进程再入组、解散后再入别的组不心跳。做法 = 移交不再停循环 + 拥有端口的进程在每次重扫、每次工具调用之后对在组槽位「没在跑就起」（`start()` 幂等、tick 按角色收手）。
+  - **解散记录按槽位归属**：`disbanded.json` 的记录带 `slot`，一个槽位的视图只显示本槽位的记录；M13 之前的旧记录没有槽位信息、一律视同 `primary`——现网「早先解散过一个组、后来在同一目录建了新组」的记录照旧可见（兼容检查抓到的差异，已修）。
+  - **面板** `lib/panel.mjs`：`/state?group=` 选组（无参数仍是零参数调用）；写端点 `actions(selector)`——批准/派工/打断/解散作用于正在看的组，解散确认 = **那个组**的名字；页头服务端渲染的组切换块（全部转义、令牌不内嵌），页面轮询与写请求跟随所选组；单组页面逐字不变。
+  - **文档**：README（工具表 25 个、新增「多组与多会话」一节）、INSTALL §6（用法 / ZCode 多会话 / DSH 多会话 / 面板 / 唤醒按槽位），排错表里 `transport-unavailable` 一行按新含义改写。
+- **测试与联调**：新增 `test/multi-group.test.mjs`（15）、`test/multi-group-tools.test.mjs`（17）、`test/wake-lease.test.mjs`（13，含**真实多进程**：leader + 两个共用成员目录的成员进程 → 只唤醒一次）、`test/pair-code-shared.test.mjs`（8）、`test/multi-process.test.mjs`（12）、`test/disband-slot.test.mjs`（7）；`test/dsh-plugin.test.mjs` +4、`test/panel.test.mjs` +5、`test/org-ops.test.mjs` +1。两个手工联调脚本（不进 `node --test`）：
+  - `node scripts/m13-multi-group.mjs`——真实多进程 e2e，13 步：两节点互为 leader/member、双向派工复命、`wg_use`、重启后槽位仍在、解散其中一组、移交后旧 leader 仍在线；ZCode 式双进程共目录——非拥有者会话入组后拥有者 3 秒级自己发现并起心跳、非拥有者会话签发的配对码被兑掉、杀掉拥有者进程后 2 秒内接管。
+  - `node scripts/m13-compat-check.mjs`——把 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 复制到临时目录、**屏蔽全部出站网络与子进程**后，用旧代码（`C:\tools\lan-peer-mcp`，默认）与新代码各起一个实例，比较 `wg_status` / `wg_tasks` / `wg_summary` 与文件布局；从不写真实目录。
+- **提交手法（多个子代理并行改同一工作区时可复用）**：按波次拆提交用**临时索引**构造——`GIT_INDEX_FILE` + `git hash-object -w --path=<仓库内路径>`（让 autocrlf 转换与 `git add` 一致）+ `git update-index --cacheinfo` + `git write-tree` + `git commit-tree` + `git update-ref`，全程不动工作区；每笔提交 `git worktree add --detach` 到临时目录跑全量验绿后再移除。互为前提的波次（A1 与 A2、A1b 与面板）并为一笔，保证每笔提交自身全绿。
 - **「身份不同」的解读**：按「角色不同」处理——同一 instanceId 在不同组里可以是不同角色；一个实例持多个 instanceId（同一应用以多个成员身份进同一个组）留作后续，未做。
-- **隔离策略**：开发在 git worktree `D:\DS-Harness\lan-peer-mcp-m13`（分支 `m13-multi-group`）里做——DSH 的 junction 直连主工作树，主树必须停在可用版本，避免半成品被 DSH 重启时加载。每波全绿才合回 main。
-- **真机验收的限制**：加载新代码需要重启 ZCode / DSH，二者用户不在时都不能由主 agent 重启（ZCode 重启会终止本会话）。所以验收靠多进程 e2e 脚本（临时 stateDir）+ 用真实状态目录副本做兼容性检查；真机验收留待用户回来。
+- **真机验收步骤（用户回来后做；主 agent 不能重启 ZCode / DSH——重启 ZCode 会终止本会话）**
+  0. 前提已就绪：`C:\tools\lan-peer-mcp` = 0.2.0-alpha（32 个文件与 main 逐字节一致；隔离冒烟通过：stdout 只有 JSON 帧、25 个工具）；DSH 的 junction 直连 main。**部署后、重启前**：在跑的 ZCode 会话进程用的仍是内存里的 0.1.9，此时新开的会话虽然跑新代码，但旧拥有者进程不写标记 → 仍会 `transport-unavailable`、从新会话发的配对码旧拥有者也验不了（与 0.1.9 行为相同，不是回归）。**重启 ZCode 后恢复正常**。
+  1. 用户先重启 ZCode，再重启 DSH。
+  2. **单组不变**：新 ZCode 会话里 `wg_status` → `server.version` = `0.2.0-alpha`、`workGroup` 仍是 `e0f868f0`（leader）、`transport.listening: true`、顶层没有 `groups` / `current` 两键、`workGroup.lastDisbanded` 仍是 `3debd229` 那条；`wg_groups` → 1 行（`primary`、leader、current）；`~/.lan-peer-mcp/transport-owner.json` 出现（pid = 最早那个会话的进程）。DSH 重启后 `wg_status` 照旧是成员，会话台账续聊不受影响。
+  3. **多会话（ZCode）**：再开一个新的 ZCode 会话（非拥有者）→ `wg_status.transport` 为 `listening:true` + `heldBy:"another-process"`；`wg_panel` 回 `ok:true` 且带 `heldBy`（持有者的面板地址，浏览器能打开）；在这个新会话里 `wg_invite_code` 不再回 `transport-unavailable`（会真发一枚码；全实例同时只有一枚活码，发新顶旧）。
+  4. **实测调查③（DSH 按会话记当前组）**：让 DSH 在**两个不同的 DSH 会话**里分别 `wg_use` 到不同的组、再各自 `wg_status`——`current` 不同即证实宿主把 `exec.agent.id` 传到了插件；若两个会话的 `current` 总是相同，说明宿主没传会话 id（回落 `default`），把现象记回本节。
+  5. **用户场景（DSH 领导一个组、ZCode 当成员）**：DSH `wg_create { projectName: "dsh-led" }` → 落 DSH 的第二个槽位（`~/.lan-peer-mcp-dsh/groups/g-1/`），DSH `wg_groups` 两行；DSH `wg_invite_code { group: <新组> }` → 码；ZCode（任意会话）`wg_join { code, endpoint: "http://127.0.0.1:7789" }` → ZCode 的第二个槽位；DSH `wg_approve { peerId: <ZCode>, group: <新组> }`；几秒内 DSH 的 `wg_status { group: <新组> }` 里 ZCode 在线（心跳由 ZCode 的拥有者进程发；若迟迟不在线，先查拥有者进程是否还在）。
+  6. **DSH → ZCode 派工**（ZCode 当成员；ZCode 的 `wake.json` 现为 appserver 通道、已启用）：DSH `wg_spawn { peerId: <ZCode>, group: <新组>, … }` → ZCode 被唤醒的会话按【多组提示】带 `group` 调 `wg_tasks` → `wg_report` → DSH 侧 reported。
+  7. **ZCode → DSH 派工**（原组；DSH 同时在两个组）：照常 `wg_spawn` → DSH 注入会话带 `group` 领取并复命。
+  8. **面板**：ZCode 侧 `http://127.0.0.1:7780/?token=…`、DSH 侧面板 → 页头出现组切换按钮；在 DSH 领导的组视图里解散，要输入的是**那个组**的名字。
+  9. **可选（已修缺陷的真机确认）**：在原组里 ZCode `wg_transfer_leader { peerId: <DSH> }` → 10 秒后 DSH 的 `wg_status` 里 ZCode 仍是在线成员。
+  10. 测完清理：把测试用的组解散（`wg_disband { group }`），空槽会被复用。
+- **已知限制 / 未做（M13）**
+  1. 「身份不同」= 角色不同；一个实例持多个 instanceId 未做。
+  2. 两个会话**同时** `wg_create` / `wg_join` 可能抢到同一个空槽（未加锁）。
+  3. 被唤醒的会话调 `wg_tasks` 不带 `group` 时按「该调用域的当前组」回落；多组时靠唤醒指令里的【多组提示】，没做「按 task id 跨槽位回落」。
+  4. 次级槽位被解散后该槽位变空、调用域的当前组回落到第一个在组的槽位，工具面上没有「刚刚哪个组没了」的提示（记录在实例级 `disbanded.json` 里、带 `slot`）；等该槽位被新组复用后才在它的视图里显示。
+  5. 端口接管只认同实例的进程（标记文件 + pid 探活）；别的状态目录的实例占口不接管，如实报 `transport-unavailable`。pid 被复用的极端情况下视图可能短暂误报，下一拍重扫自愈。
+  6. 拥有端口的进程空闲时每 3 秒读几个小文件（重扫）；非拥有者每 5 秒试绑一次端口。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
 
@@ -288,16 +309,18 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ## 分发与安装
 
-- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.9-alpha.tgz`（含 `cordis.patch.yml` 与 `dsh-bridge/` 子包）。`files` = `mcp` / `lib` / `dsh-bridge` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
-- 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
-- 安装副本自测：`version=0.1.9-alpha`、`transport.listening=true`、23 个工具齐全。
-- **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。
-- **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、21 个 `wg_*` 出现在工具表（M11 起）。
+- 打包：`npm pack` → `lan-peer-mcp-0.2.0-alpha.tgz`（32 个文件；`files` = `mcp` / `lib` / `dsh-bridge` / `README.md` / `INSTALL.md` / `cordis.patch.yml`，含 `cordis.patch.yml` 与 `dsh-bridge/` 子包）。
+- 本机安装（0.2.0 的做法，可照搬）：先解包到 `C:\tools\lan-peer-mcp.new` 并**逐文件与仓库比对**（内容级验证），再用隔离状态目录冒烟（临时 `LAN_PEER_MCP_STATE_DIR` + 端口 0 + 面板关闭，绝不碰真实状态目录），最后两次改名切换（`lan-peer-mcp` → `lan-peer-mcp.bak-<ts>`、`.new` → `lan-peer-mcp`）把空窗压到最小。旧版备份保留未删（现有 13 份，最早 2026-12-09）。
+- **部署前确认交付代码里没有运行期动态 `import()`**：有的话换盘上的文件会让在跑的进程混载新旧模块。0.2.0 确认过：`lib` / `mcp` / `dsh-bridge` 里没有。
+- 安装副本自测（0.2.0-alpha）：`version=0.2.0-alpha`、`transport.listening=true`、25 个工具、stdout 只有 JSON 帧。
+- **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。**0.2.0 起还多一条**：旧进程不写 `transport-owner.json`，所以部署后到重启之前，新开的会话仍会 `transport-unavailable`（见 M13 真机验收第 0 步）。
+- **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。链接直连仓库 = 部署 = 重启 DSH。重启后 `7789` 监听、25 个 `wg_*` 出现在工具表。
 
 ## 多实例与多组（实测结论）
 
-- **「一个组」是按实例算，不是按机器**：组状态在 `<stateDir>/wg.json`。同机两个客户端只要端口与状态目录不同，就能分属两个不同的组。真正的限制是「一个实例只能在一个组」。
-- **两个实例都配 7788 不会串线**：第二个 bind 失败 → `transport.listening=false` + `reason=EADDRINUSE`，`wg_create/wg_join/wg_invite` 直接回 `transport-unavailable`。
+- **一个实例可以在多个组里（0.2.0 起）**：组状态按槽位落盘——第一个组在 `<stateDir>/wg.json`（`primary` 槽位），之后的组在 `<stateDir>/groups/g-<n>/wg.json`；角色按组各自算。「身份」仍按实例算：同一状态目录 = 同一个 `instanceId`。
+- **同机多个客户端 = 多个实例**：各自独立的状态目录 + 不同端口（或 `LAN_PEER_MCP_PORT=0`）。两个**不同状态目录**的实例配同一个端口不会串线：第二个 bind 失败 → `transport.listening=false` + `reason=EADDRINUSE`，`wg_create` / `wg_join` / `wg_invite` 回 `transport-unavailable`（0.2.0 起只有这种情况才算 `transport-unavailable`）。
+- **同一状态目录被多个进程共用是 ZCode 的常态**（每个聊天会话一个服务进程）：最先绑上端口的进程持有传输端口、面板与心跳循环；其它进程照常干活（实例级视图 + `heldBy:"another-process"`），拥有者退出后几秒内被接管。细节与真机验收步骤见 M13 小节。
 - **`LAN_PEER_MCP_PORT=0` 可用**：系统分配端口并如实上报（对端拿到的就是真实端口），不必手工挑。
 
 ## 已知未做（记录，未擅自扩张）
@@ -314,6 +337,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 10. **M9 的权限请求默认拒绝**（见上，配 `mode:"yolo"` 时不产生权限询问），需要工具的任务会降级。
 11. ~~M10 唤醒器四个待修缺陷~~ → **全部已修**（1–3 见「M10.1」，4 广播+预检见「M10 收尾」，均 2026-12-10/11 完成）。
 12. **DSH 桌面 renderer 会 OOM**：2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`（dsh-desktop 0.2.2-rc.5 / Electron 44.7.0）。长会话 + 大块工具输出是诱因，控制单轮输出、长会话定期重开。
+13. **M13 的已知限制与未做**：见 M13 小节末「已知限制 / 未做（M13）」（同时建组/入组抢同一个空槽未加锁、次级槽位被解散后工具面没有提示、唤醒会话不带 `group` 时按当前组回落等）。**M13 真机验收未做**（等用户重启 ZCode 与 DSH）。
 
 ## 与 lan-peers 的关系
 
