@@ -263,7 +263,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **设计：`PLAN.md` §6.9**（12 条）。要点：身份 = `state.json` / `peers.json` / `pair-code.json` / `burned-tokens.json`，主身份在根状态目录（零迁移），槽位身份在槽位目录；`wg_create` / `wg_join` 新增 `identity: "new"`；带自有身份的槽位永不被普通建组/入组复用；入站鉴权在每个身份的配对表里各找一次、逐个验签、第一个通过者胜出（nonce 只在验签成功后登记）；`/v1/pair` 的码在每个身份的存储里依次兑换、任一成功即命中。**实施前读码补上的三条**（第 10–12 条）：同一个组出现在两个槽位时按槽位键寻址（当前组记槽位键、选择器歧义时参照当前槽位否则报歧义并列出槽位键、传输层按已验签身份找组包、`wg_groups` 的 `current` 按槽位比、唤醒提示改用槽位键）；`identity: "new"` 失败时回滚刚生成的身份；身份名册每次现读。
 - **工作区**：隔离 worktree `D:\DS-Harness\lan-peer-mcp-m14`，分支 `m14-multi-identity`（从 main `d61752c` 切出，基线 366 条全绿）。
 - **分波**：A1（`lib/group-registry.mjs`：槽位身份、`identity: "new"` 与回滚、`identityRoster()`、当前组按槽位键记、选择器歧义、按身份找槽）∥ B（`mcp/peer-server.mjs`：鉴权逐身份验签、配对逐身份兑换、按已验签身份找组包、处理函数改用组包身份）→ A2（`lib/instance.mjs` / `mcp/protocol.mjs` / `lib/wg-runtime.mjs`：接线、`identity` 入参、`wg_groups` 行带身份、唤醒提示的槽位键变体）→ C（集成用例「同一实例两个身份进同一个组」+ 真实多进程 e2e + 面板 + 文档）。
-- **进度（2026-12-12 23:30）**：A1 与 B 两路子代理并行进行中；回来后主 agent 读实现验收（B 是安全敏感点，逐行看）→ 提交 → 派 A2 → C → 全量 + e2e + 兼容检查 → 合回 main → 升版部署。
+- **进度（2026-12-12 23:45 更新）**：A1（`08ecd08`）、B（`ea0850d`）、A2（`782ee56`）三波已由子代理交付、主 agent 逐波验收并提交（B 是安全敏感点，逐行核过；A2 验收裁决了三处——`wg_groups` fallback 行带身份的两条既有 deepEqual 按钦定名单同步补键、登记表 `TypeError` 折成 `-32602`、`identity:"new"` 跳过建组幂等捷径；A2 声明的 `sharedSlotKey` 接线缺口由主 agent 补上）。全量 **387 条 / 386 pass / 0 fail / 1 skipped**，现网状态目录副本兼容检查 `COMPAT OK`。C 波（真实多进程 e2e + 文档）进行中；回来后主 agent 验收 → 合回 main → 升版部署。
 - **已知取舍**：带自有身份的槽位退出/解散后保留身份文件、不再被复用，目前没有「用某个已有身份再入组」的入口（闲置身份；需要时再加）。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
