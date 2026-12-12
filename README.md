@@ -54,7 +54,7 @@
 | `wg_revoke_resource` | 提供方 | **撤回**自己登记的资源：本地字节立删、目录条目带 `revoked` 标记直到原过期时点（M12） |
 | `wg_join` / `wg_tasks` / `wg_report` | member | 入组 / 拉队列 / 复命 |
 
-- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-revoked` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused` / `not-owner`（M12）/ `unknown-group` / `ambiguous-group`（M13）。移交被拒 / 不可达就是 `peer-refused` / `peer-unreachable`；角色错用（member 调 `wg_disband`、leader 调 `wg_leave`）与参数错沿用既有口径，走 `-32602`。
+- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-revoked` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused` / `not-owner`（M12）/ `unknown-group` / `ambiguous-group`（M13）/ `slot-busy`（0.2.1）。移交被拒 / 不可达就是 `peer-refused` / `peer-unreachable`；角色错用（member 调 `wg_disband`、leader 调 `wg_leave`）与参数错沿用既有口径，走 `-32602`。
 - **路径永不过协议**：工具输出里既没有绝对路径也没有令牌；摘要只给计数与时间戳。
 - **多组**（M13）：19 个工具带可选 `group` 入参选择本实例的哪个组，省略 = 调用域的当前组——详见下面的「多组与多会话」。
 
@@ -64,13 +64,16 @@
 
 - **槽位**：第一个组照旧落在状态目录本身（= `primary` 槽位，老安装零迁移），之后的组各占 `<stateDir>/groups/g-<n>/`，组级文件（wg/tasks/resources/stages/下载区/唤醒与 dsh 台账）都在各自槽位里。槽位空了（解散/退出）会被复用，所以「建组→解散→再建组」的旧流程仍走 `primary`，路径与今天逐字一致。
 - **`group` 入参**（可选，19 个工具）：完整 `workGroupId`；它的唯一前缀（≥4 个字符）；本实例组里唯一的组名；槽位键（`primary` / `g-<n>`）。查无此组 → `unknown-group`；歧义 → `ambiguous-group`。省略 = 调用域的「当前组」。
-- **`wg_groups`**（无参）：列出本实例的全部组（每行 `group` / `name` / `role` / `current` / `members` / `tasks`）与当前组。**`wg_use { group }`**：把调用域的当前组切到指定的组。`wg_create` / `wg_join` 成功后新组自动成为该调用域的当前组；当前组所在槽位失效（解散/退出）时自动回落到第一个在组的槽位。
+- **`wg_groups`**（无参）：列出本实例的全部组（每行 `group` / `name` / `role` / `current` / `members` / `tasks`）与当前组；载荷另带两键（0.2.1）：`lost` = 本调用域最近丢的组（`{ workGroupId, projectName, at, reason: "disbanded" | "left" }`，没丢过为 `null`），`lastDisbanded` = 实例级最近一次解散记录加「那个槽位现在是否为空」。**`wg_use { group }`**：把调用域的当前组切到指定的组。`wg_create` / `wg_join` 成功后新组自动成为该调用域的当前组；当前组所在槽位失效（解散/退出）时自动回落到第一个在组的槽位。
+- **丢了组之后**（0.2.1）：选择器指向一个已经没了的组时仍是 `unknown-group`，但报文会说明那个组是解散了还是本机退出了、什么时候。
+- **不带 `group` 时的回落**（0.2.1，仅当实例同时在多个组）：`wg_report` / `wg_correct` / `wg_interrupt` 带着任务 id → 落到唯一含这个任务的组；`wg_tasks` → 当前组没有欠复命的任务、而恰好只有一个别的成员组有 → 去那个组。显式 `group` 永远优先；哪都没有或有歧义就照旧走当前组，不猜。
+- **同时建组/入组**（0.2.1）：取空槽前先认领（`<槽位目录>/slot-claim.json`，独占创建，调用收尾即释放），所以同实例的几个会话同时 `wg_create` / `wg_join` 会各落各的槽，不会互相覆盖；空槽全被别的会话占住时回 `slot-busy`，稍后重试即可。
 - **`wg_status`**：仅当实例同时在多个组时，顶层才多出 `groups` 与 `current` 两键；单组实例（含还没建组）的载荷与从前逐字一致。
 - **建组与入组**：`wg_create` 的组名与调用域当前组相同、且那个组是本实例领导的 → 原样返回那个组（幂等，保留旧口径）；否则走空槽新建。`wg_join` 配对后发现已是该组成员 → 不重复入组，切当前组并回 `{ ok, joined:false, already:true }`。`wg_leave` / `wg_disband` / `wg_transfer_leader` 只作用于 `group`（或当前组）所指的那一个槽位。
 - **调用域**：ZCode（stdio 面）是「一个聊天会话一个服务进程」→ 每个会话各有自己的当前组；DSH（插件面）用宿主传来的调用方会话 id → 每个 DSH 会话各有自己的当前组。
 - **ZCode 多进程**：所有会话进程共用同一个状态目录，最先绑上端口的进程持有传输端口、面板与各循环；其它会话照常工作——**任何会话都能建组、邀请、发配对码、派工**（每次工具调用前重扫槽位目录，别的进程建的组下一拍就能看到）。`wg_status.transport` 回答的是实例级事实（端口被同实例另一进程持有时带 `heldBy: "another-process"`）；在别的会话里调 `wg_panel` 会给出持有者进程的面板地址；持有端口的进程退出后几秒内同实例的另一个进程接管。`transport-unavailable` 现在只在占着端口的是另一个状态目录的实例时出现。
 - **唤醒按槽位**：每个成员槽位有自己的唤醒运行器与 dsh 会话台账；槽位目录下有 `wake.json` 就用它，否则继承根目录的 `wake.json`。同一槽位同一时刻只有一个进程当唤醒者（租约文件 `<槽位目录>/wake-lease.json`）。实例同时在多个组里时，唤醒指令末尾会提示被唤醒的 agent：调用 `wg_tasks` / `wg_report` 必须带 `group`（值为任务所在组的 workGroupId）。
-- **配对码跨进程可验**：活码的哈希记录落 `<stateDir>/pair-code.json`（0600，只存 sha256，**明文码永不落盘**），所以同实例的另一个进程（另一会话）也能验码、发码。一个实例同时仍只有一个活码（发给任何组的码共用同一枚：发新的会顶掉旧的）。
+- **配对码跨进程可验**：活码的哈希记录落 `<stateDir>/pair-code.json`（0600，只存 sha256，**明文码永不落盘**），所以同实例的另一个进程（另一会话）也能验码、发码。一个实例同时仍只有一个活码（发给任何组的码共用同一枚：发新的会顶掉旧的）。码上带着签发它的组；那个组已经解散或退出后，这枚码兑不了（回 `invalid-code`），不会被引到本实例的另一个组。
 - **心跳自愈**：`wg_transfer_leader` 之后旧 leader（降为成员）继续心跳；退出后同进程再入组、解散后再以成员身份入别的组也会重新心跳——拥有传输端口的进程在每次工具调用与定时重扫后把在组槽位的循环拉回来。
 - **面板**：地址形如 `http://127.0.0.1:<端口>/?token=<令牌>`。多组时页头有组切换按钮，也可以直接用 `&group=<组>` 打开某个组；批准/派工/打断/解散作用于正在看的那个组，解散确认要输入的是**那个组**的名字。
 - **兼容性**：单组实例的行为与线上报文不变；文件布局除下面「任务与资源账本」里列的小文件外不变；工具数 23 → **25**。
@@ -153,6 +156,6 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 - `<stateDir>/resources-index.json`（leader 的编目）与 `<stateDir>/resources/`（提供方的实体）：leader 只转发**接口 + 5 分钟一次性令牌**，不搬字节。leader 自己登记的资源由成员直连 leader 的 endpoint 取件（M4 边界①，M5 修）。
 - M6 移交时这两本账随组整体易主（新 leader 直接接管全量记录），解散时先打进快照再删。
 - M13：这两本账与 stages/downloads/唤醒台账一样都是**组级**文件，按槽位落盘——`primary` 槽位就是状态目录本身（路径与从前逐字一致），其余槽位在 `<stateDir>/groups/g-<n>/`。
-- M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳）。这些都只有哈希/pid/端口，没有新的密钥落盘。
+- M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳），取槽的那一瞬间还有 `slot-claim.json`（空槽认领，pid+时间戳，调用收尾即删）。这些都只有哈希/pid/端口，没有新的密钥落盘。
 
-测试：`npm test`（同一套用例，全量 316 条 / 315 pass / 1 skipped，2026-12-12 口径）：它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。
+测试：`npm test`（同一套用例，全量 366 条 / 365 pass / 1 skipped，2026-12-12 口径）：它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）、`node scripts/m13-multi-group.mjs`（M13 多组，14 步）。
