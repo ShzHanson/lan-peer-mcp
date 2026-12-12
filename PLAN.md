@@ -392,6 +392,13 @@ B(需要)          leader                     A(持有)
 9. **唤醒契约带组**。实例同时在多个组里时，唤醒指令追加一行：本实例属于多个工作组，调用 `wg_tasks` / `wg_report` 时必须带 `group`（值为本任务所在组的 workGroupId）。只有一个组时契约文本逐字不变。
 10. **面板**。`/state?group=` 选择要看的组，响应为 `{ status(所选组), groups, current, tasks, stages, wake }`；写端点接受请求体里的 `group`。界面加组切换（后一波）。
 11. **多进程可见性**（ZCode）：每次工具调用前重新扫描槽位目录（只看各槽位 `wg.json` 的有无），有变化才重建运行时——另一个会话进程新建/解散的槽位，这一进程下一次调用时就能看到。只有拥有传输端口的进程为新出现的成员槽位启动心跳循环；唤醒者的唯一性由租约保证。
+12. **多进程补洞**（2026-12-12 追加——A1 落地后验收时核出的洞，均由「ZCode 一会话一进程共目录」直接导出）：
+    - **拥有者定时重扫**：拥有传输端口的进程每 3 秒（`slotScanMs`）扫一次槽位目录。第 11 条只靠「下一次工具调用」，可拥有者是最早那个会话的进程，可能长时间不调工具——别的会话 `wg_join` 进来的成员槽位就永远没人心跳，6 秒后 leader 眼里本机离线。
+    - **同实例标记与实例级可达性**：拥有者监听成功后写 `<stateDir>/transport-owner.json { pid, port, at }`（0600，**只写不删**——崩溃时没人来得及删，语义是「这个端口上一次由本实例的某个进程持有」，是否活着靠 pid 探活）。没抢到端口的进程若读到「标记里的 pid 是活着的另一个进程」⇒ **同实例的兄弟持有端口**：工具门（`transportGate`）与 `wg_status.transport` 按**实例级**回答——`{ listening:true, port:<兄弟的端口>, reason:null, heldBy:"another-process" }`。依据：正确的事实是「这个身份的端点有没有人在服务」，不是「本进程有没有绑上」；按后者判，ZCode 里除第一个会话外的所有会话都建不了组、请不了人。状态目录里没有标记（占口的是别的状态目录的实例 = 陌生人）⇒ 行为与现状逐字一致（`EADDRINUSE` + `transport-unavailable`，不重试）。**循环归属不变**：心跳、成员首拉、重扫只在拥有者进程里跑。
+    - **端口接管**：传输或面板因 `EADDRINUSE` 没起来、且标记文件存在 ⇒ 每 5 秒（`transportRetryMs`）重试一次，谁绑上谁当拥有者（重扫槽位、起全部循环、改写标记）。覆盖「拥有者进程退出后没人再绑」与「ZCode 重启时新进程撞上还没退干净的旧进程 → 永久 `transport-unavailable`」（后者是 0.1.9 及更早就有的老毛病）。
+    - **面板同理**：`<stateDir>/panel-owner.json { pid, port, at }`；本进程没起面板而标记进程活着、且 `panel-token` 读得到 ⇒ `wg_panel` 回兄弟的面板地址（`heldBy:"another-process"`），否则回现状的原因。
+    - **配对码跨进程**：活码原先只在签发进程的内存里，而入站 `/v1/pair` 全部落在拥有者进程 ⇒ 兄弟会话签发的码必被拒（main 上即如此，只是没人在第二个会话里发过码）。改为**盘上的哈希记录为准**：`<stateDir>/pair-code.json { version, tokenHash, issuedAt, expiresAt, workGroupId }`（0600，**明文码照旧不落盘**）；`redeem` 先判烧录否决、再比对盘上哈希、没有记录才走原内存路径（逐字保留）；`issue` 写盘尽力而为，失败则退回「仅本进程可验」。
+    - **可注入**（测试用）：`createInstance` 的 `ownerPid`、`pidAlive`、`slotScanMs`、`transportRetryMs`。
 
 **兼容性硬约束**：现有 234 条用例逐字不变，唯一许可的改动是两处「钦定名单」随新增内容同步——工具数 23→25、`TOOL_ERROR_CODES` 追加 `unknown-group` / `ambiguous-group`；若既有用例逐字钉了某工具的 `inputSchema`，按新增可选 `group` 同步。单组实例的行为、文件布局、线上报文全部不变。
 
@@ -401,9 +408,12 @@ B(需要)          leader                     A(持有)
 - **A2 工具面**：`mcp/protocol.mjs`（`group` 入参、`wg_groups` / `wg_use`、`wg_status` 追加、建组/入组的槽位语义）。
 - **A3 唤醒**：租约、契约带组、`wake.json` 继承。
 - **B DSH 会话域**：DSH 调工具的写法是 `tool.execute(exec.arguments, exec)`，第二参里 `exec.agent.id` 即调用方会话 id（静态读码已证实，`@deepseek-ai/dsh-tools` 0.2.2-rc.5 `lib/pipeline.js:477`；待真机验证）。插件面把它作为调用域传入，当前组按会话记。
-- **C 收尾**：面板组切换、多进程 e2e 脚本（两个节点互为 leader/member）、真实状态目录副本的兼容检查、INSTALL / HANDOVER。
+- **A1b 多进程补洞**（A1 验收后追加，设计第 12 条）：`lib/instance.mjs`——拥有者定时重扫、同实例标记与实例级视图、端口/面板接管、`panelActions(selector)`；`mcp/protocol.mjs` 仅 `transportView` 透传 `heldBy`；`test/multi-process.test.mjs`。
+- **D 配对码跨进程**（设计第 12 条）：`lib/pair-store.mjs`、`test/pair-code-shared.test.mjs`。
+- **C1 面板**：`lib/panel.mjs` 转发 `?group=`、`actions(selector)`、界面组切换（写请求带 `group`、选择器转义）、解散确认按所选组；`test/panel.test.mjs` 追加。
+- **C2 收尾**：多进程 e2e 脚本、真实状态目录副本的兼容检查、7 个「无参」工具的描述润色、INSTALL / README / HANDOVER。
 
-**验收**：旧用例零改动全绿；`test/multi-group.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
+**验收**：旧用例零改动全绿；`test/multi-group.test.mjs`、`test/multi-group-tools.test.mjs`、`test/multi-process.test.mjs`、`test/wake-lease.test.mjs`、`test/pair-code-shared.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」，外加一段 **ZCode 式多进程**：A 的状态目录由两个进程共用，非拥有者那个进程入组、发配对码，几秒内 leader 侧看到 A 在线、新成员凭那个码配对成功，拥有者退出后另一个进程接管端口；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
 
 ## 7. 风险与未决
 

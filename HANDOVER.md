@@ -4,8 +4,8 @@
 
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理（general-purpose）完成**，主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准）；验收由主 agent 自己跑 `node --test` 并核对汇报。
 
-> 状态：**M0–M11 全部完成 · M7 本地 Web 只读看板 V1 已实现 · M12 DSH 会话注入唤醒通道已实现 · 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · `node --test` **163 条（162 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **22 个**（`wg_invite_code`/`wg_panel`）
-> 版本 `0.1.2-alpha`（… + M11 wg_invite_code + Claude 入组 + claude 唤醒通道后台会话模式 + 三次 Desktop env 污染修复）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。
+> 状态：**M0–M12 全部完成 · 运期三期已交付（面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊）· 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · main 上 `node --test` **234 条（233 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **23 个**（M13 合入后 25 个）
+> 版本 `0.1.9-alpha`（部署在 `C:\tools\lan-peer-mcp`，ZCode 用；DSH 侧 junction 直连本仓库）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。**进行中：M13 单实例多组多会话**（代码在 worktree `D:\DS-Harness\lan-peer-mcp-m13`、分支 `m13-multi-group`，见下文 M13 小节的「进度」）。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -20,7 +20,7 @@
 
 **核心只有一处**：`lib/instance.mjs` —— 身份 / 消息库 / 工作组运行时 / peer HTTP / 心跳。两个适配器都只是壳。
 
-**下一步（用户已定，未开工）**：`M7` 本地 Web 管理面板，**与 ZCode 侧一起做**，细节另议。硬约束已写进 `PLAN.md` §6.1：只监听 `127.0.0.1`、一次性 token + Origin 校验、零依赖单文件、资源只显示文件名不显示路径、先只读看板再写操作。
+**进行中：M13 单实例多组多会话**（用户授权「调查后自主决策」；设计与进度见下文 M13 小节、PLAN §6.7）。代码在隔离 worktree 里做，**主工作树必须停在可用版本**（DSH 的 junction 直连它）。真机验收需要重启 ZCode / DSH——用户不在时主 agent 不能重启（重启 ZCode 会终止本会话），留待用户回来。
 
 **最新一条腿**：`M8` 成员侧唤醒器（2026-12-09）——任务到达即起子进程跑客户端 CLI（ZCode `-p --json`），取 `response` 自动复命，成员侧不再需要人先说话。开关/护栏/已知边界见 `PLAN.md` §6.2，真联调脚本 `scripts/m8-wake-e2e.mjs`。
 
@@ -30,7 +30,7 @@
 
 ```
 cd D:\DS-Harness\lan-peer-mcp
-node --test                # 全量（147 条）
+node --test                # 全量（main 234 条；worktree 的 M13 分支更多，以该分支 HANDOVER 进度为准）
 node mcp/server.mjs        # 直接起 MCP stdio 进程，手灌 JSON-RPC 帧调试
 node scripts/m6-org-ops.mjs   # 三进程真联调：建组→退出→移交→解散
 ```
@@ -193,10 +193,18 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **现状约束**：工具调用无会话维度（两个入口都走 `callTool(name, args)` + 进程级全局上下文）；状态按实例一份（身份 `state.json`、配对表 `peers.json` 按实例；组/任务/资源/阶段/唤醒逻辑上属于组但也只有一份）。DSH 插件一个进程一个实例、`wg_*` 按名注册，同进程装两个实例会重名。
 - **调查结论（2026-12-12，详见 PLAN §6.7）**：①**ZCode 每个聊天会话各起一个服务进程**，全部共用同一个状态目录，只有最先绑上端口的进程拥有传输端口/面板/成员心跳循环（探针实测：新建会话 → `server.mjs` 进程 1→2，创建时刻=会话创建时刻；子代理不另起进程）——所以 ZCode 的「单实例多会话」现实是「多进程共享一份状态」，组选择靠显式 `group` 或进程内粘性默认。②**唤醒循环没有单写者保护**：任何读到同一状态目录、唤醒已启用、角色为 member 的进程都会挑任务唤醒；至今没出事是因为 ZCode 侧一直是 leader——M13 必须带「每组一个唤醒者」的租约。③**DSH 调工具时会传调用方会话**：`@deepseek-ai/dsh-tools` 调已注册工具的写法是 `tool.execute(exec.arguments, exec)`（`app.asar!/dsh/node_modules/@deepseek-ai/dsh-tools/lib/pipeline.js:477`，0.2.2-rc.5；0.1.5-rc.3 备份同句），第二参 `exec.agent.id` 即调用方会话 id（`Agent.id: SessionId`；registry 强制 `agent.id === session.id`）。插件侧写法 `async execute(args, exec) { const sid = exec?.agent?.id; }`。这是静态读码结论，**未做运行时验证**——真机验收时要实测一次。⚠️ 老插件 `lan-peers/lib/tools.mjs:900` 写的是 `exec?.agent?.sessionId`，当前版 Agent 上没有这个字段（只有 `id`），它的 `self-session` 检查在当前版 DSH 上实际失效——老插件只读不改，仅告知用户。另查到：cordis 的 patch 按 `id` 路由、不按 `name` 去重，同一插件以不同 id 加载两次机制上可行（无先例，未实验）。④`/v1/pair` 对已配对的对端是轮换密钥而不是拒绝，同一对节点可再配对（互为 leader 可行），但响应的 `workGroupId` 要改成「配对码所属的组」。
 - **设计定稿：PLAN §6.7**（组合层多组、不重写单组运行时；平铺目录 = `primary` 槽位零迁移，其余槽位 `<stateDir>/groups/g-<n>/`；`group` 选择器；调用域级当前组；建组/入组走空槽；传输层按组路由；配对码带组；唤醒租约；唤醒契约带组）。**分波**：A1 核心组合层 → A2 工具面 → A3 唤醒 → B DSH 会话域（视调查①）→ C 面板/文档/e2e/兼容检查。
+- **进度（2026-12-12 17:40；代码都在 worktree、尚未提交；main 仍是 234 条的 0.1.9-alpha）**
+  - **第一波已交付并验收**（全量 266 条 / 265 pass / 1 skipped，主 agent 复跑确认）：
+    - A1 核心组合层：`lib/group-registry.mjs`（新：槽位登记表、选择器 `resolve`、按调用域的当前组、`sync()` 重扫、`acquireEmpty()`、`list()`/`view()`/`use()`/`memberSlot()`）；`lib/instance.mjs`（`routeTool` / `routedCall` / `ctxFor(runtime, scopeKey)`、`context().groups` 契约、`panelState(panelQuery)`、`callTool(name, args, scope)`）；`mcp/peer-server.mjs`（可选 `groups` 解析器、带 `workGroupId` 的路由按组找、不命中回 `workgroup-mismatch`、`/v1/pair` 回配对码所属的组；旧「一袋子 store」签名保留）；`lib/pair-store.mjs`（`issue({ ttl, workGroupId })`）；`lib/wg-runtime.mjs`（可选 `shared`，不传时逐字同旧）。
+    - A2 工具面：19 个工具共用可选 `group` 入参；新工具 `wg_groups`（无参）/ `wg_use { group }`；工具数 23→25；错误码 `unknown-group` / `ambiguous-group`；`wg_status` 仅多组时追加顶层 `groups` / `current`。
+    - B DSH 面：`callerSessionId(exec)` 取 `exec.agent.id`（回落 `exec.agent.session.id`）作为 `{ session }` 调用域；取不到则 `default`。
+  - **A1 验收时核出的五个洞**（前一个已修，后四个追加为 PLAN §6.7 设计第 12 条）：①`activateSlot` 无条件起心跳 → 已修：仅端口拥有者进程起循环（+2 条用例 → 268 条，已验收）；②拥有者只在工具调用时才重扫槽位，而它可能长期不调工具 → 追加「拥有者定时重扫」；③工具门 `transportGate` 按「本进程是否持有端口」判 → ZCode 里除第一个会话外都建不了组/请不了人 → 追加「同实例标记 `transport-owner.json` + **实例级**可达性视图（`heldBy:"another-process"`）」；④拥有者进程退出后没人再绑端口（ZCode 重启撞上未退净的旧进程会永久 `transport-unavailable`，老毛病）→ 追加「端口/面板接管」；⑤**配对码只在签发进程的内存里**，而 `/v1/pair` 全落在拥有者进程 → 兄弟会话发的码必被拒（main 上即如此）→ 追加「盘上哈希记录 `pair-code.json`，明文照旧不落盘」。
+  - **进行中（四路并行子代理，文件面互不相交）**：A3 唤醒租约 + 唤醒指令带组（`lib/wg-runtime.mjs`、`lib/group-registry.mjs`、`test/wake-lease.test.mjs`）；A1b 多进程补洞（`lib/instance.mjs`、`mcp/protocol.mjs` 仅 `transportView`、`test/multi-process.test.mjs`）；D 配对码跨进程（`lib/pair-store.mjs`、`test/pair-code-shared.test.mjs`）；C1 面板组切换（`lib/panel.mjs`、`test/panel.test.mjs`）。
+  - **未开始**：C2（多进程 e2e 脚本、真实状态目录副本兼容检查、7 个「无参」工具描述润色、INSTALL/README）→ 按波次提交 → 合回 main 升 `0.2.0-alpha` → 推送部署 → 真机验收。
+  - **接手须知**：①A1 定稿版六个文件的快照在 `/tmp/m13-snap/a1/`（= `C:\Users\user\AppData\Local\Temp\m13-snap\a1`），用来把 A1 与其后的 A1b/A3 拆成两笔提交——手法是临时索引（`GIT_INDEX_FILE` + `git hash-object -w` + `git write-tree` + `git commit-tree` + `git update-ref`）构造提交，**全程不动工作区**（子代理在跑时更不能动）。②兼容检查脚本必须**先屏蔽全部出站网络**再起实例：真实 DSH 成员状态目录的副本会去拉现网 leader 的队列，可能触发真实注入。
 - **「身份不同」的解读**：按「角色不同」处理——同一 instanceId 在不同组里可以是不同角色；一个实例持多个 instanceId（同一应用以多个成员身份进同一个组）留作后续，未做。
 - **隔离策略**：开发在 git worktree `D:\DS-Harness\lan-peer-mcp-m13`（分支 `m13-multi-group`）里做——DSH 的 junction 直连主工作树，主树必须停在可用版本，避免半成品被 DSH 重启时加载。每波全绿才合回 main。
 - **真机验收的限制**：加载新代码需要重启 ZCode / DSH，二者用户不在时都不能由主 agent 重启（ZCode 重启会终止本会话）。所以验收靠多进程 e2e 脚本（临时 stateDir）+ 用真实状态目录副本做兼容性检查；真机验收留待用户回来。
-- **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
 
