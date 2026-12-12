@@ -1,11 +1,18 @@
 // M13 工具面多组（PLAN §6.7 第 2、4、5、7 条）的验收用例：
 // group 入参只出现在钦定的 19 个工具上；wg_groups / wg_use 两个新工具（有 groups 视图与缺视图
-// 两种形态）；wg_status 顶层追加 groups / current；建组与重发码把 workGroupId 传给 issue()；
-// wg_join 对「已是成员」的组不再 join。手法同 protocol.test.mjs：手搓 context，直接调 callTool。
+// 两种形态）；wg_status 顶层仅在实例同时属于多个组时才追加 groups / current（单组——含还没
+// 建组——的载荷与从前逐字一致，见末尾两条真实实例用例）；建组与重发码把 workGroupId 传给
+// issue()；wg_join 对「已是成员」的组不再 join。手法同 protocol.test.mjs：手搓 context，直接调
+// callTool；真实实例用例走 createInstance（同 multi-group.test.mjs 的起法）。
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
 
+import { createInstance } from "../lib/instance.mjs";
 import { TOOLS, TOOL_ERROR_CODES, callTool } from "../mcp/protocol.mjs";
 
 // 与 mcp/protocol.mjs 的 GROUP_SCHEMA.description 逐字一致 —— 两边一起改才算改对了。
@@ -405,4 +412,79 @@ test("TOOL_ERROR_CODES carries the two multi-group codes and no duplicates", () 
   assert.equal(TOOL_ERROR_CODES.includes("ambiguous-group"), true);
   assert.equal(TOOL_ERROR_CODES.length, new Set(TOOL_ERROR_CODES).size);
   assert.equal(Object.isFrozen(TOOL_ERROR_CODES), true);
+});
+
+// --- ⑧ 真实实例：wg_status 的 groups / current 仅当实例同时在多个组时出现 ---
+// （PLAN §6.7 第 7 条 + 兼容性硬约束：wg_status 是每个 agent 都会调的工具，单组实例——
+//   含还没建组——的载荷不做计划外的形状变化。手搓 context 钉不了 multi 这个 getter 的
+//   组合层语义，所以这两条用 createInstance 起真实例。）
+
+function tempDir(label) {
+  return path.join(os.tmpdir(), "lan-peer-mcp-m13-tools-" + label + "-" + randomUUID());
+}
+
+function removeDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* a leftover tmp dir is harmless */
+  }
+}
+
+/** One full instance on an OS-assigned loopback port, panel off (same start as multi-group.test.mjs). */
+function startNode(label) {
+  const stateDir = tempDir(label);
+  return { stateDir, instance: createInstance({ port: 0, host: "127.0.0.1", stateDir, panelPort: "off", log: () => {} }) };
+}
+
+test("wg_status on a real instance carries no groups/current keys while it is in one group or none", async () => {
+  const { stateDir, instance } = startNode("single");
+  try {
+    // 还没建组：载荷里没有 groups / current 两键
+    const none = payload(await instance.callTool("wg_status", {}));
+    assert.equal(Object.prototype.hasOwnProperty.call(none, "groups"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(none, "current"), false);
+
+    // 单组（primary 槽位）：仍然没有这两键，旧键全在
+    const created = payload(await instance.callTool("wg_create", { projectName: "only-one" }));
+    assert.equal(created.ok, true);
+    const single = payload(await instance.callTool("wg_status", {}));
+    assert.equal(single.ok, true);
+    assert.equal(single.workGroup.workGroupId, created.workGroup.workGroupId);
+    assert.equal(single.identity.role, "leader");
+    assert.equal(Object.prototype.hasOwnProperty.call(single, "groups"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(single, "current"), false);
+  } finally {
+    await instance.close();
+    removeDir(stateDir);
+  }
+});
+
+test("wg_status grows groups and current once a real instance belongs to two groups", async () => {
+  const { stateDir, instance } = startNode("double");
+  try {
+    const first = payload(await instance.callTool("wg_create", { projectName: "alpha" }));
+    assert.equal(first.ok, true);
+    // 第二次建组走空槽：实例此刻才同时属于两个组
+    const second = payload(await instance.callTool("wg_create", { projectName: "beta" }));
+    assert.equal(second.ok, true);
+    assert.notEqual(second.workGroup.workGroupId, first.workGroup.workGroupId);
+
+    const status = payload(await instance.callTool("wg_status", {}));
+    assert.equal(Object.prototype.hasOwnProperty.call(status, "groups"), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(status, "current"), true);
+    assert.equal(status.groups.length, 2);
+    // current 是调用域的当前组：wg_create 成功后新槽位成为当前组（PLAN §6.7 设计 3/5）
+    assert.equal(status.current, second.workGroup.workGroupId);
+    assert.deepEqual(
+      status.groups.map((row) => [row.group, row.name, row.role, row.current]),
+      [
+        [first.workGroup.workGroupId, "alpha", "leader", false],
+        [second.workGroup.workGroupId, "beta", "leader", true],
+      ],
+    );
+  } finally {
+    await instance.close();
+    removeDir(stateDir);
+  }
 });

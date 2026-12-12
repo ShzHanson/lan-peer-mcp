@@ -250,7 +250,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_invite_code",
     description:
-      "Leader side, no arguments. Hand out a fresh one-shot 6-digit pairing code (10 minute TTL) for the CURRENT work group, so a brand-new unpaired machine can still get in after creation: it runs wg_join({ code, endpoint }) with this leader's endpoint, shows up as pending, and becomes active after wg_approve — the same flow as the code wg_create returned at group creation. Only one code lives at a time: issuing a new one retires the previous code, and a code is burned by the first successful redeem. Leader-only: run wg_create on this machine first.",
+      "Leader side. The optional group argument selects which work group of this instance to issue the code for (see wg_groups); omit it for the current group. Hand out a fresh one-shot 6-digit pairing code (10 minute TTL) for that work group, so a brand-new unpaired machine can still get in after creation: it runs wg_join({ code, endpoint }) with this leader's endpoint, shows up as pending, and becomes active after wg_approve — the same flow as the code wg_create returned at group creation. Only one code lives at a time for the whole instance: issuing a new one retires the previous code, and a code is burned by the first successful redeem. Leader-only: run wg_create on this machine first.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -363,7 +363,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_tasks",
     description:
-      "Member side. Pull this machine's queue from the leader and return it: tasks that are assigned, running or interrupted and still owe a report for their current attempt, at most 20, oldest first. The pull is also the delivery moment — the leader promotes work queued while this machine was offline from pending to assigned — and it re-sends any report the leader never acknowledged, deduped on (taskId, attemptSeq). On the leader it returns the ledger view of every task handed out. Filesystem paths never appear.",
+      "Member side. The optional group argument selects which work group's queue to pull (see wg_groups); omit it for the current group. Pull this machine's queue from the leader and return it: tasks that are assigned, running or interrupted and still owe a report for their current attempt, at most 20, oldest first. The pull is also the delivery moment — the leader promotes work queued while this machine was offline from pending to assigned — and it re-sends any report the leader never acknowledged, deduped on (taskId, attemptSeq). On the leader it returns the ledger view of every task handed out. Filesystem paths never appear.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -409,7 +409,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_resources",
     description:
-      "Provider side. List the resources this machine registered: resourceId, filename, bytes, sha256, registeredAt and expiresAt. Expired entries are dropped (and their bytes deleted) before the list is built. Filesystem paths never appear.",
+      "Provider side. The optional group argument selects which work group's registrations to list (see wg_groups); omit it for the current group. List the resources this machine registered: resourceId, filename, bytes, sha256, registeredAt and expiresAt. Expired entries are dropped (and their bytes deleted) before the list is built. Filesystem paths never appear.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -455,7 +455,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_catalog",
     description:
-      "Leader side. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. A resource its owner revoked stays listed with revoked:true and revokedAt until its normal expiry (transparent and auditable; it can no longer be fetched — the leader stops issuing tokens for it). No paths and no tokens ever appear here.",
+      "Leader side. The optional group argument selects which work group of this instance to catalog (see wg_groups); omit it for the current group. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. A resource its owner revoked stays listed with revoked:true and revokedAt until its normal expiry (transparent and auditable; it can no longer be fetched — the leader stops issuing tokens for it). No paths and no tokens ever appear here.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -465,7 +465,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_summary",
     description:
-      "Leader side. Print this group's progress for a human as a fixed-order text list: work group name / id / role and current stage, every member with status and lastSeenAt, task counts overall and per member (pending, assigned, running, reported, interrupted, done), resource count and total bytes, how many members wait for approval, and the newest timestamp the state itself carries. Deterministic and model-free: the same state prints byte-identical text — no model call, no generated field, no network, the text is a pure function of the current view (the one thing that ages by itself is member liveness: a silent member turns offline after 6 seconds, and that is a state change, not a formatting artifact). Returns { ok, summaryText, stats }, where stats carries the same numbers in structured form from the same computation. No path, no token, and no instruction or report body ever appears: bodies are counted, never quoted.",
+      "Leader side. The optional group argument selects which group's progress to print (see wg_groups); omit it for the current group. Print this group's progress for a human as a fixed-order text list: work group name / id / role and current stage, every member with status and lastSeenAt, task counts overall and per member (pending, assigned, running, reported, interrupted, done), resource count and total bytes, how many members wait for approval, and the newest timestamp the state itself carries. Deterministic and model-free: the same state prints byte-identical text — no model call, no generated field, no network, the text is a pure function of the current view (the one thing that ages by itself is member liveness: a silent member turns offline after 6 seconds, and that is a state change, not a formatting artifact). Returns { ok, summaryText, stats }, where stats carries the same numbers in structured form from the same computation. No path, no token, and no instruction or report body ever appears: bodies are counted, never quoted.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -498,7 +498,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_leave",
     description:
-      "Member side, no arguments. Leave this work group for good: the leader is told (POST /v1/wg/leave with reason \"left\", so this machine's row stays in the table with status \"left\" and no heartbeat can revive it), then the local wg.json is archived to <stateDir>/wg.left-<ts>.json and dropped — the identity (instanceId) and the pairing table are NOT touched, so this machine can join another group later. Order matters: the local exit always happens, a leader that cannot be reached only makes the reply say delivered:false (with delivery.code peer-unreachable / peer-refused / not-paired). Returns { ok, left:true, workGroupId, delivered, delivery, archived }. A leader cannot leave its own group — it runs wg_disband instead. No path is ever returned.",
+      "Member side. The optional group argument selects which work group to leave (see wg_groups); omit it for the current group. Leave this work group for good: the leader is told (POST /v1/wg/leave with reason \"left\", so this machine's row stays in the table with status \"left\" and no heartbeat can revive it), then the local wg.json is archived to <stateDir>/wg.left-<ts>.json and dropped — the identity (instanceId) and the pairing table are NOT touched, so this machine can join another group later. Order matters: the local exit always happens, a leader that cannot be reached only makes the reply say delivered:false (with delivery.code peer-unreachable / peer-refused / not-paired). Returns { ok, left:true, workGroupId, delivered, delivery, archived }. A leader cannot leave its own group — it runs wg_disband instead. No path is ever returned.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -508,7 +508,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_disband",
     description:
-      "Leader side, no arguments. End the work group: first pack wg.json + tasks.json + resources-index.json into <stateDir>/disbanded/<workGroupId>.json (0600) so nothing is lost, then send POST /v1/wg/disband to every member whose status is not \"left\", then drop this machine's group state (wg.json, the task ledger and the resource catalog; identity and the pairing table stay). Each member that receives it archives its own wg.json, forgets the group and records lastDisbanded in <stateDir>/disbanded.json — which is what wg_status.workGroup.lastDisbanded shows afterwards, on both sides. A member that is offline or refuses is listed with delivered:false and NEVER blocks the disband. Returns { ok, disbanded:true, workGroupId, snapshot:{ workGroupId, projectName, disbandedAt, tasks, resources, members }, notified:[{ peerId, delivered, code }] }. No path is ever returned.",
+      "Leader side. The optional group argument selects which work group to end (see wg_groups); omit it for the current group. End the work group: first pack wg.json + tasks.json + resources-index.json into <stateDir>/disbanded/<workGroupId>.json (0600) so nothing is lost, then send POST /v1/wg/disband to every member whose status is not \"left\", then drop this machine's group state (wg.json, the task ledger and the resource catalog; identity and the pairing table stay). Each member that receives it archives its own wg.json, forgets the group and records lastDisbanded in <stateDir>/disbanded.json — which is what wg_status.workGroup.lastDisbanded shows afterwards, on both sides. A member that is offline or refuses is listed with delivered:false and NEVER blocks the disband. Returns { ok, disbanded:true, workGroupId, snapshot:{ workGroupId, projectName, disbandedAt, tasks, resources, members }, notified:[{ peerId, delivered, code }] }. No path is ever returned.",
     inputSchema: {
       type: "object",
       properties: { group: GROUP_SCHEMA },
@@ -702,9 +702,11 @@ export function buildStatusPayload(ctx) {
         ? ctx.waking.stats()
         : { enabled: false, running: 0, attempted: 0, lastAt: null, lastCode: null },
   };
-  // M13 (PLAN §6.7 第7条)：多组实例的组清单只在组合层给了 groups 视图时出现 ——
-  // 单组上下文没有这个键，载荷与从前逐字一致。
-  if (ctx.groups) {
+  // M13 (PLAN §6.7 第7条 + 兼容性硬约束)：wg_status 顶层的 groups（本实例全部组的清单）与
+  // current（调用域当前组）仅当实例同时在多个组时才出现 —— `multi` 是 context().groups 契约
+  // 里的 getter（在组运行时数 > 1）。单组实例（含还没建组）的载荷与从前逐字一致：wg_status
+  // 是每个 agent 都会调的工具，不做计划外的形状变化。
+  if (ctx.groups && ctx.groups.multi === true) {
     payload.groups = ctx.groups.list();
     payload.current = ctx.groups.current;
   }

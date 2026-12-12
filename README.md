@@ -1,4 +1,4 @@
-# lan-peer-mcp (M9)
+# lan-peer-mcp (M13)
 
 零依赖的 MCP stdio server，为 lan-peer 工作组（leader / member）提供本机工具面。计划与决策见 `PLAN.md`。
 
@@ -20,7 +20,7 @@
 
 `args` 用 `mcp/server.mjs` 的绝对路径。进程由客户端拉起、agent 退出即退出（无守护进程，见 PLAN §3.2）。
 
-> 安装、多客户端同机挂载、各客户端（ZCode / Claude Desktop / DSH）的互联实测经验与坑，见 **`INSTALL.md`**（§3 登记细节、§7 按客户端的互联经验）。
+> 安装、多客户端同机挂载、各客户端（ZCode / Claude Desktop / DSH）的互联实测经验与坑，见 **`INSTALL.md`**（§3 登记细节、§6 多组与多会话、§8 按客户端的互联经验）。
 
 ## 监听面（务必知道的三件事）
 
@@ -28,18 +28,20 @@
 - **没有 TLS**：信封是应用层的 v1 加密（`x-peer-enc: v1`），链路上没有证书、没有握手、不做服务器身份证明。
 - 门是三层：**配对码**（6 位一次性，10 分钟 TTL，错 10 次 429）→ **per-peer 请求签名**（带时钟窗与 nonce 防重放）→ **v1 信封**（同一方向密钥；`/v1/health` 与 `/v1/pair` 除外）。
 
-端口被别的进程占住时，本进程仍提供 stdio 工具面：`wg_status.transport` 会给出 `{ listening: false, port, reason }`（`EADDRINUSE` 之类写进 `reason`），而 `wg_create` / `wg_join` / `wg_invite` 直接回 `code: "transport-unavailable"`。
+端口被占分两种（M13）：占口的是**同一实例的另一个进程**（ZCode 一会话一进程的常态）→ `wg_status.transport` 如实回 `{ listening: true, port, heldBy: "another-process" }`，工具面一切照常；占口的是别的状态目录的实例 → `wg_status.transport` 给出 `{ listening: false, port, reason }`（`EADDRINUSE` 之类写进 `reason`），而 `wg_create` / `wg_join` / `wg_invite` / `wg_invite_code` 直接回 `code: "transport-unavailable"`。持有端口的同实例进程退出后，几秒内会有另一个进程接管端口。
 
 请求体上限 M6 从 64 KiB 放宽到 **256 KiB**：一次移交要在信封里装下整本任务账本与资源编目。它仍对所有路由生效（含 `/v1/pair`）。
 
-## 工具面（M6，20 个 + M11 wg_invite_code，共 21 个）
+## 工具面（25 个：M6 的 20 个 + M7 wg_panel + M11 wg_invite_code + M12 wg_revoke_resource + M13 wg_groups / wg_use）
 
 | 工具 | 侧 | 作用 |
 |---|---|---|
-| `wg_status` | 共有 | 本机身份、监听面、工作组视图（member 侧还有 `lastStage`；解散后还有 `lastDisbanded`） |
+| `wg_status` | 共有 | 本机身份、监听面、工作组视图（member 侧还有 `lastStage`；解散后还有 `lastDisbanded`；多组时顶层多出 `groups` 与 `current`） |
 | `wg_chat` | 共有 | 本机聊天日志 |
+| `wg_panel` | 共有 | **本机 Web 面板**（只绑 `127.0.0.1`，默认 7780）：与 `wg_status` 同源的视图 + 写操作（批准/派工/打断/解散，M7 V2），地址形如 `http://127.0.0.1:<端口>/?token=<令牌>` |
+| `wg_groups` / `wg_use` | 共有 | 多组面（M13）：列出本实例的全部组 / 把调用域的当前组切到指定的组 |
 | `wg_create` / `wg_invite` / `wg_approve` | leader | 建组 + 一次性配对码 / 邀请（已配对对端） / 人工审批 |
-| `wg_invite_code` | leader | 对当前组**重新发一枚**一次性配对码（10 分钟 TTL），让全新未配对成员也能入组（M11） |
+| `wg_invite_code` | leader | 对所选组（缺省当前组）**重新发一枚**一次性配对码（10 分钟 TTL），让全新未配对成员也能入组（M11） |
 | `wg_spawn` / `wg_interrupt` / `wg_correct` | leader | 派工 / 打断 / 改指令（离线只排队，不判失败） |
 | `wg_summary` | leader | **给真人的进度清单**：确定性文本 + 结构化 `stats`，不调模型、不读时钟、不联网 |
 | `wg_stage_close` | leader | **阶段收尾**：写快照、把 reported/done 归入历史（`archived:true`）、广播给在线成员 |
@@ -49,10 +51,29 @@
 | `wg_transfer_leader` | leader | **移交**：把权威状态（全量任务/资源 + `resourceKey`）交给一个 active 成员，自己降为 member |
 | `wg_register_resource` / `wg_resources` | 提供方 | 登记一个本地文件 / 列出本机登记的资源（只有元数据） |
 | `wg_request_resource` | 请求方 | 向 leader 申请并**直连持有方**取件，落地后校验 sha256 |
+| `wg_revoke_resource` | 提供方 | **撤回**自己登记的资源：本地字节立删、目录条目带 `revoked` 标记直到原过期时点（M12） |
 | `wg_join` / `wg_tasks` / `wg_report` | member | 入组 / 拉队列 / 复命 |
 
-- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused`。M6 **没有新增码**：移交被拒 / 不可达就是 `peer-refused` / `peer-unreachable`；角色错用（member 调 `wg_disband`、leader 调 `wg_leave`）沿用既有口径，走 `-32602`。
+- 对外失败一律是 `{ ok:false, code, message }`（MCP 层 `isError: true`），码表固定：`peer-unreachable` / `peer-refused` / `not-paired` / `invalid-code` / `transport-unavailable` / `resource-not-found` / `resource-revoked` / `resource-corrupt` / `bad-token` / `token-expired` / `token-reused` / `not-owner`（M12）/ `unknown-group` / `ambiguous-group`（M13）。移交被拒 / 不可达就是 `peer-refused` / `peer-unreachable`；角色错用（member 调 `wg_disband`、leader 调 `wg_leave`）与参数错沿用既有口径，走 `-32602`。
 - **路径永不过协议**：工具输出里既没有绝对路径也没有令牌；摘要只给计数与时间戳。
+- **多组**（M13）：19 个工具带可选 `group` 入参选择本实例的哪个组，省略 = 调用域的当前组——详见下面的「多组与多会话」。
+
+## 多组与多会话（M13）
+
+一个实例（一个状态目录 + 一个身份 + 一个传输端口）可以同时属于多个工作组，各组的角色可以不同：A 组当 leader、B 组当 member。例：ZCode 领导 G1（DSH 是成员），同时 DSH 领导 G2（ZCode 是成员）。一个实例只持一个身份（instanceId）；「身份不同」按「角色不同」实现。
+
+- **槽位**：第一个组照旧落在状态目录本身（= `primary` 槽位，老安装零迁移），之后的组各占 `<stateDir>/groups/g-<n>/`，组级文件（wg/tasks/resources/stages/下载区/唤醒与 dsh 台账）都在各自槽位里。槽位空了（解散/退出）会被复用，所以「建组→解散→再建组」的旧流程仍走 `primary`，路径与今天逐字一致。
+- **`group` 入参**（可选，19 个工具）：完整 `workGroupId`；它的唯一前缀（≥4 个字符）；本实例组里唯一的组名；槽位键（`primary` / `g-<n>`）。查无此组 → `unknown-group`；歧义 → `ambiguous-group`。省略 = 调用域的「当前组」。
+- **`wg_groups`**（无参）：列出本实例的全部组（每行 `group` / `name` / `role` / `current` / `members` / `tasks`）与当前组。**`wg_use { group }`**：把调用域的当前组切到指定的组。`wg_create` / `wg_join` 成功后新组自动成为该调用域的当前组；当前组所在槽位失效（解散/退出）时自动回落到第一个在组的槽位。
+- **`wg_status`**：仅当实例同时在多个组时，顶层才多出 `groups` 与 `current` 两键；单组实例（含还没建组）的载荷与从前逐字一致。
+- **建组与入组**：`wg_create` 的组名与调用域当前组相同、且那个组是本实例领导的 → 原样返回那个组（幂等，保留旧口径）；否则走空槽新建。`wg_join` 配对后发现已是该组成员 → 不重复入组，切当前组并回 `{ ok, joined:false, already:true }`。`wg_leave` / `wg_disband` / `wg_transfer_leader` 只作用于 `group`（或当前组）所指的那一个槽位。
+- **调用域**：ZCode（stdio 面）是「一个聊天会话一个服务进程」→ 每个会话各有自己的当前组；DSH（插件面）用宿主传来的调用方会话 id → 每个 DSH 会话各有自己的当前组。
+- **ZCode 多进程**：所有会话进程共用同一个状态目录，最先绑上端口的进程持有传输端口、面板与各循环；其它会话照常工作——**任何会话都能建组、邀请、发配对码、派工**（每次工具调用前重扫槽位目录，别的进程建的组下一拍就能看到）。`wg_status.transport` 回答的是实例级事实（端口被同实例另一进程持有时带 `heldBy: "another-process"`）；在别的会话里调 `wg_panel` 会给出持有者进程的面板地址；持有端口的进程退出后几秒内同实例的另一个进程接管。`transport-unavailable` 现在只在占着端口的是另一个状态目录的实例时出现。
+- **唤醒按槽位**：每个成员槽位有自己的唤醒运行器与 dsh 会话台账；槽位目录下有 `wake.json` 就用它，否则继承根目录的 `wake.json`。同一槽位同一时刻只有一个进程当唤醒者（租约文件 `<槽位目录>/wake-lease.json`）。实例同时在多个组里时，唤醒指令末尾会提示被唤醒的 agent：调用 `wg_tasks` / `wg_report` 必须带 `group`（值为任务所在组的 workGroupId）。
+- **配对码跨进程可验**：活码的哈希记录落 `<stateDir>/pair-code.json`（0600，只存 sha256，**明文码永不落盘**），所以同实例的另一个进程（另一会话）也能验码、发码。一个实例同时仍只有一个活码（发给任何组的码共用同一枚：发新的会顶掉旧的）。
+- **心跳自愈**：`wg_transfer_leader` 之后旧 leader（降为成员）继续心跳；退出后同进程再入组、解散后再以成员身份入别的组也会重新心跳——拥有传输端口的进程在每次工具调用与定时重扫后把在组槽位的循环拉回来。
+- **面板**：地址形如 `http://127.0.0.1:<端口>/?token=<令牌>`。多组时页头有组切换按钮，也可以直接用 `&group=<组>` 打开某个组；批准/派工/打断/解散作用于正在看的那个组，解散确认要输入的是**那个组**的名字。
+- **兼容性**：单组实例的行为与线上报文不变；文件布局除下面「任务与资源账本」里列的小文件外不变；工具数 23 → **25**。
 
 ## 组织操作与本地文件（M6）
 
@@ -121,12 +142,15 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 | `LAN_PEER_MCP_WAKE_PROVIDER_CONFIG` | 空 | M9：个人 provider 配置路径（其中该 provider 必须 `enabled:true`） |
 | `LAN_PEER_MCP_WAKE_MODE` | 空（用客户端默认 `build`） | M9：会话模式 `plan\|build\|edit\|yolo\|guarded\|auto`；`yolo` 与 cli 通道口径一致（不产生权限询问） |
 | `LAN_PEER_MCP_PORT` | `7788` | 监听端口 |
-| `LAN_PEER_MCP_STATE_DIR` | `~/.lan-peer-mcp` | 身份、配对、工作组、任务账本、资源与阶段快照的落盘目录（0700 目录 / 0600 文件） |
+| `LAN_PEER_MCP_PANEL_PORT` | `7780` | M7：本机 Web 面板端口（只绑 `127.0.0.1`）；`0` = 系统分配，`off` = 不开面板 |
+| `LAN_PEER_MCP_STATE_DIR` | `~/.lan-peer-mcp` | 身份、配对、工作组、任务账本、资源与阶段快照的落盘目录（0700 目录 / 0600 文件）；M13 多组时其余槽位落 `<STATE_DIR>/groups/g-<n>/` |
 
 ## 任务与资源账本
 
 - `<stateDir>/tasks.json`：leader 端是权威，member 端是本地镜像。幂等键 `(taskId, attemptSeq)`——同一对重复上报只认第一次。成员离线时派工记 `pending`（不判失败），上线第一次心跳或 `wg_tasks` 时补发为 `assigned`，并对未送达的复命重发。
 - `<stateDir>/resources-index.json`（leader 的编目）与 `<stateDir>/resources/`（提供方的实体）：leader 只转发**接口 + 5 分钟一次性令牌**，不搬字节。leader 自己登记的资源由成员直连 leader 的 endpoint 取件（M4 边界①，M5 修）。
 - M6 移交时这两本账随组整体易主（新 leader 直接接管全量记录），解散时先打进快照再删。
+- M13：这两本账与 stages/downloads/唤醒台账一样都是**组级**文件，按槽位落盘——`primary` 槽位就是状态目录本身（路径与从前逐字一致），其余槽位在 `<stateDir>/groups/g-<n>/`。
+- M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳）。这些都只有哈希/pid/端口，没有新的密钥落盘。
 
-测试：`node --test`。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。
+测试：`node --test`（全量 309 条 / 308 pass / 1 skipped，2026-12-12 口径）。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。
