@@ -307,6 +307,17 @@ export function createPeerServer({
       return send(res, 401, { ok: false, error: "invalid-code" });
     }
 
+    // M13（PLAN §6.7 调查④）：响应回「配对码所属的组」；码没带组（旧调用方）时回落到顶层
+    // 工作组 —— 旧口径逐字不变，多组时也只是把「唯一那个组」换成了「码上写的那个组」。
+    const codeHasGroup = typeof redeemed.workGroupId === "string" && redeemed.workGroupId !== "";
+    const codeBag = codeHasGroup ? bagById(redeemed.workGroupId) : null;
+    // 码上写了组、但那个组已经不在了（签码之后该组解散 / 本机退出了）→ 直接拒绝且不写配对表：
+    // 一枚为已消失的组签发的码，不能把来方引到本实例此刻的另一个组。码在这一步已被 redeem
+    // 烧掉（防重放），正好；码没带组的旧口径照旧回落。
+    if (codeHasGroup && !codeBag) {
+      return send(res, 401, { ok: false, error: "invalid-code" });
+    }
+
     const inboundSecret = newSecret();
     const peerPort = Number.isFinite(body.port) ? body.port : null;
     peerStore.upsert({
@@ -318,9 +329,6 @@ export function createPeerServer({
       inboundSecret, // 我新生成、对方签给我用的 key
       pairedAt: new Date(now()).toISOString(),
     });
-    // M13（PLAN §6.7 调查④）：响应回「配对码所属的组」；码没带组（旧调用方）时回落到顶层
-    // 工作组 —— 旧口径逐字不变，多组时也只是把「唯一那个组」换成了「码上写的那个组」。
-    const codeBag = typeof redeemed.workGroupId === "string" && redeemed.workGroupId !== "" ? bagById(redeemed.workGroupId) : null;
     const group = codeBag ? codeBag.workGroupStore.status() : workGroupStore.status();
     return send(res, 200, {
       ok: true,
