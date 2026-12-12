@@ -77,6 +77,8 @@ B(需要)          leader                     A(持有)
 - 令牌由 leader 私钥签（HMAC），提供方只验签 + 验 exp + 验 resourceId，不需要认识请求方。
 - 令牌 TTL 建议 5 分钟、一次性（用后作废），并由 leader 的账本记录撤销。
 
+**资源撤销（运期第二期定稿，2026-12-12，补已知未做 #3 的功能缺口）**：提供方发起——新工具 `wg_revoke_resource { resourceId }`（须已入组且是该资源的 owner）：本地字节**立即删除**，台账条目标记 `{revoked:true, revokedAt}`（保留到原过期时点照常惰性清理），并按既有 resource-announce 的同一条通路把撤销告知 leader（镜像其重发/幂等口径）；leader 收到后给目录条目打 revoked 标记并停发取用令牌，此后 `wg_request_resource` 对该 id 如实回新错误码 **`resource-revoked`**（区别于 not-found——「曾经有，被撤了」是诚实的信息）。`wg_catalog` 里撤销条目仍可见（带 revoked 标记，透明可审计）。范围边界：只有 owner 能撤自己的资源；leader 侧强制撤他不掌握的字节做不到也不做；撤销不可撤销（撤了就是没了，重新注册是新 id）。
+
 ### 3.2 没有守护进程时怎么办（回答「D3 之后我们该怎么做」）
 
 前提：**不写服务、不开机自启**。MCP 进程由 agent 客户端拉起，agent 一退出它就死 —— 这既是约束也是特性（成员一旦关软件就该显示下线）。在这个前提下，靠四条设计拿到「看起来像常驻」的效果：
@@ -238,6 +240,8 @@ B(需要)          leader                     A(持有)
 **实测（`scripts/m9-appserver-e2e.mjs`，2026-12-09）**：两轮任务 `session/create` 只发生 1 次，第二轮在同一 sessionId 里答出第一轮埋的数字（9s + 2s）；服务端会在 `session/create` 期间发**反向请求**（`session/requestRuntimePreferences`）—— 不回就 15 秒超时 `-32022`，客户端必须会答。
 
 **权限口径（实测后定案）**：会话模式用 `LAN_PEER_MCP_WAKE_MODE` 控制（`plan|build|edit|yolo|guarded|auto`，实测 `session/setMode` 收 `{sessionId, mode}` 且 `session/read` 回读一致）。`yolo` 下**不产生权限询问**，与 cli 通道的 `--prompt` 默认 yolo 对齐 —— 这是给无人看管唤醒的推荐口径。不设模式则走客户端默认 `build`，此时 `interaction/requestPermission` 一律回 `{decision:"deny"}`（唤醒客户端不替模型批权限），需要工具的任务会被模型看到「被拒」。**界面可见性没有变化**：会话仍写同一个库，桌面端仍只在启动时读，重启后才出现 —— M9 换来的是「同一会话多轮」，不是「界面实时出现」。
+
+**cli 通道会话续聊（运期第二期定稿，2026-12-12，用户点名立项）**：cli 通道从「一条任务一个新会话」升级为可选续聊——`wake.json` cli 段新增 `"resume": true`（**默认关**，老用户行为逐字不变）。开启后：首条任务照旧 `-p` 新会话，成功则把结果里的 session id 存进 runner（续聊态，面板 `hasSession` 可见）；后续任务带 `--resume <sessionId>` 续聊（客户端为 `zcode` 时用其 resume 旗标，真实旗标名以 `zcode -p --help` 为准，**子代理只许查 help 文本，严禁真机唤醒烧 token**；测试全部走桩）。丢弃规则与 claude 通道同款：`bad-output` / 超时 / 打断 / spawn 失败 → 丢弃续聊态，下一条任务重新开新会话；correction 重跑属成功路径的延续，**保留**同一会话（纠正指令在原上下文里续，语义最顺）。资源/候选模型/白名单语义不受影响。generic 通道不做（外部命令无会话概念，维持记录）。
 
 ---
 

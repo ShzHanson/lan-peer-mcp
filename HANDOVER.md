@@ -214,6 +214,18 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - **连带修订（主 agent）**：`mcp/protocol.mjs` wg_stage_close 工具描述里的 `lastClosedStage` 表述、`scripts/m51-stage-replay.mjs` 对旧字段的直读（改为数组末条 + 旧格式回退）。
 - **批次收官**：全量 **196 条 / 195 pass / 1 skipped** 全绿（主 agent 复跑确认），版本 **0.1.6-alpha**。
 - **补刀（0.1.7-alpha，批次收官后立刻修）**：`SERVER_VERSION` 原为 `mcp/protocol.mjs` 里的硬编码字面量（停在 0.1.3）——历次升版只动 package.json，`wg_status`/initialize 一直报旧版本串，真机上「盘上 0.1.6、进程报 0.1.3」造成过误判（面板内容证明代码其实是新的）。已单源化：模块加载时读 package.json 的 `version`（取不到回退 `"unknown"` + stderr 一行，绝不阻断启动），新增协议测试钉住「SERVER_VERSION === package.json.version」、stdio 两处字面量断言改读 package.json 比对。动态导入实测：改 package.json 即时生效。全量 **197 条 / 196 pass / 1 skipped** 全绿。**教训：升版从此只动 package.json 一处**。
+
+### 运期批次第二期（2026-12-12 开工，用户离开、授权自排）
+
+用户立项「cli/generic 续聊」并授权补已知未做缺口。定稿已写进 PLAN（§6.2 cli 续聊 / §3.1 资源撤销）。单与顺序（并行切面互不相交）：
+
+1. **cli 通道会话续聊**（新立项）：`wake.json` cli 段 `"resume": true` 默认关；成功续聊、异常丢弃、correction 保留同会话——细节见 PLAN §6.2 定稿。切面：`lib/wake-runner.mjs` + wake 测试。
+2. **#3 资源撤销路径**（唯一功能缺口）：`wg_revoke_resource` 工具 + leader 目录 revoked 标记 + 新错误码 `resource-revoked`——细节见 PLAN §3.1 定稿。切面：`lib/`、`mcp/protocol.mjs`、`mcp/peer-server.mjs`。
+3. **小型收尾**（等 #2 交付后做，同文件面）：#5 按路由 body 上限（`/v1/pair` 收紧、默认 256 KiB 不变）+ #6 残余 DSH 插件面 `panelPort` 配置项（默认 0 随机不变）。
+
+不做重申：#4（上期裁决维持）、#7/8/9/10/12（设计行为与环境边界，维持记录）、generic 通道续聊（无会话概念）。
+
+完成判定：全量绿 → 0.1.8-alpha → 提交推送 → 部署 `C:\tools`（内容级验证）→ 本节补结果。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
