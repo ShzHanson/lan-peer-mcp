@@ -166,6 +166,8 @@ test("wg_groups falls back to the single group with best-effort counts, never th
     tasks: { summary: () => ({ total: 7, byStatus: { done: 7 }, items: [] }) },
   });
   const out = payload(callTool("wg_groups", {}, ctx));
+  // M14（PLAN §6.9 设计 5）：行追加 identity —— fallback 路径与多组路径同一口径，
+  // 手造 context 的 identity 齐全时带上（纯增量，行为断言不变）。
   assert.deepEqual(out, {
     ok: true,
     current: "gw-one-0001",
@@ -176,6 +178,7 @@ test("wg_groups falls back to the single group with best-effort counts, never th
         name: "only",
         role: "leader",
         current: true,
+        identity: { instanceId: "11111111-1111-4111-8111-111111111111", name: "tester", primary: true },
         members: { active: 2, pending: 1, offline: 1 },
         tasks: { total: 7, byStatus: { done: 7 } },
       },
@@ -208,6 +211,7 @@ test("wg_groups not in a group falls back to an empty listing, and without a tas
         name: "only",
         role: "member",
         current: true,
+        identity: { instanceId: "11111111-1111-4111-8111-111111111111", name: "tester", primary: true },
         members: { active: 0, pending: 0, offline: 0 },
         tasks: { total: 0, byStatus: {} },
       },
