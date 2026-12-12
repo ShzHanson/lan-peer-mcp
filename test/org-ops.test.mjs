@@ -582,3 +582,48 @@ test("⑪ 发新码作废旧码：issue 两次，旧码 join 失败、新码成�
     await leader.close();
   }
 });
+
+// M13 R 修：wg_transfer_leader 之后旧 leader 降为成员，但心跳循环必须继续跑 —— 循环的起停
+// 归实例层管，运行时移交路径里不该 stop。曾经移交后调了 agent.stop()：旧 leader 降级即哑掉，
+// 新 leader 六秒后就把它当 offline。
+test("⑫ 移交后旧 leader 仍是活成员：心跳循环继续跑，新 leader 眼里它保持在线", async () => {
+  const leader = await startNode({ label: "transfer-alive-leader" });
+  const heir = await startNode({ label: "transfer-alive-heir" });
+  try {
+    await group(leader, [heir], "M13 移交保活");
+    // 夹具不自动起心跳循环；按实例的真实启动方式显式起（拥有传输端口的进程给运行时起循环，
+    // 见 lib/instance.mjs 的 activateSlot）。移交前循环必须在跑，移交后才谈得上「没停」。
+    leader.wg.agent.start();
+    heir.wg.agent.start();
+    assert.equal(leader.wg.agent.running, true, "precondition: the old leader's heartbeat loop is running");
+
+    const out = await toolRaw(leader, "wg_transfer_leader", { peerId: heir.identity.instanceId });
+    assert.equal(out.isError, false);
+    assert.equal(out.payload.ok, true);
+    assert.equal(leader.wg.workGroup.raw()?.role, "member", "the old leader was demoted to member");
+
+    // 核心：循环没有被移交停掉（agent.running === true）。
+    assert.equal(leader.wg.agent.running, true, "the heartbeat loop keeps running after the handover");
+
+    // 终验：等旧 leader 降级后的下一拍真心跳落到新 leader 的账上（成员表 lastSeenAt 前进），
+    // 且状态是 active 而不是 offline。
+    const initialSeen = (await tool(heir, "wg_status")).workGroup.members.find(
+      (entry) => entry.peerId === leader.identity.instanceId,
+    )?.lastSeenAt;
+    assert.equal(typeof initialSeen, "string", "precondition: the handover wrote the old leader into the member table");
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let beat = null;
+    for (let waited = 0; waited < 15000 && beat === null; waited += 200) {
+      await sleepMs(200);
+      const row = (await tool(heir, "wg_status")).workGroup.members.find(
+        (entry) => entry.peerId === leader.identity.instanceId,
+      );
+      if (row && row.lastSeenAt !== initialSeen) beat = row;
+    }
+    assert.notEqual(beat, null, "the demoted leader's heartbeat landed on the new leader's ledger");
+    assert.equal(beat.status, "active", "the new leader sees the old leader online, not offline");
+  } finally {
+    await heir.close();
+    await leader.close();
+  }
+});

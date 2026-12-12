@@ -76,6 +76,37 @@ function stubCreateInstance(seen) {
   };
 }
 
+/**
+ * Same seam as stubCreateInstance, but callTool records how it was called — argument count
+ * included — so a test can assert the exact call shape that left the plugin (M13: whether the
+ * caller's session id traveled as the third { session } argument). Each instance's calls land
+ * as one array in `sink`, in creation order.
+ */
+function recordingCreateInstance(sink, callToolImpl) {
+  return function createInstance() {
+    let closed = false;
+    const calls = [];
+    sink.push(calls);
+    return {
+      status() {
+        return {
+          identity: null,
+          transport: { listening: false, reason: closed ? "closed" : "stub" },
+          wake: { enabled: false },
+        };
+      },
+      async callTool(...argv) {
+        calls.push({ name: argv[0], args: argv[1], scope: argv[2], argc: argv.length });
+        if (callToolImpl) return callToolImpl(...argv);
+        return { content: [{ type: "text", text: JSON.stringify({ ok: true, stub: argv[0] }) }] };
+      },
+      async close() {
+        closed = true;
+      },
+    };
+  };
+}
+
 async function listenOnce(port) {
   const server = net.createServer(() => {});
   await new Promise((resolve, reject) => {
@@ -156,7 +187,14 @@ test("① apply registers exactly the MCP tool table, in the DSH tool shape", as
       properties: { text: { type: "string", description: "Message body to send to the work group." } },
       required: ["text"],
     });
-    assert.deepEqual(toolNamed(registered, "wg_status").parameters, { type: "object", properties: {} });
+    // A2 finalized wg_status with the shared optional group selector (M13 multi-group, PLAN 6.7):
+    // pin the projected shape literally — object-rooted, exactly one property "group" (string,
+    // description travels as an annotation), and no required list at all.
+    const statusParams = toolNamed(registered, "wg_status").parameters;
+    assert.equal(statusParams.type, "object");
+    assert.deepEqual(Object.keys(statusParams.properties), ["group"]);
+    assert.equal(statusParams.properties.group.type, "string");
+    assert.equal(statusParams.required, undefined, "group is optional: wg_status pins no required list");
   } finally {
     for (const dispose of disposers) await dispose();
     removeDir(stateDir);
@@ -373,5 +411,135 @@ test("⑨ panelPort config unusable: falls back to 0, logs one line, the plugin 
     assert.equal(seen.length, badValues.length);
   } finally {
     for (const dispose of disposers) await dispose();
+  }
+});
+
+test("⑩ exec.agent.id present: callTool gets { session } as a third argument, first two unchanged", async () => {
+  const sink = [];
+  const { ctx, registered, disposers, logs } = fakeCtx();
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("session-primary") }, {
+      createInstance: recordingCreateInstance(sink),
+    });
+    const chat = toolNamed(registered, "wg_chat");
+
+    const out = await chat.execute({ text: "hello" }, { agent: { id: "sess-primary" } });
+    assert.deepEqual(out, { text: '{"ok":true,"stub":"wg_chat"}' }, "the returned shape is unchanged");
+
+    const calls = sink[0];
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].name, "wg_chat", "first argument (tool name) unchanged");
+    assert.deepEqual(calls[0].args, { text: "hello" }, "second argument (args) unchanged");
+    assert.deepEqual(calls[0].scope, { session: "sess-primary" }, "third argument carries the caller's session id");
+    assert.equal(calls[0].argc, 3, "exactly three arguments: name, args, scope");
+
+    // agent.id wins over the session fallback when both are present.
+    await chat.execute({}, { agent: { id: "sess-a", session: { id: "sess-b" } } });
+    assert.equal(calls[1].argc, 3);
+    assert.deepEqual(calls[1].scope, { session: "sess-a" }, "exec.agent.id is the primary source");
+    assert.deepEqual(calls[1].args, {});
+
+    // The session id never reaches the log.
+    assert.equal(logs.some((line) => line.includes("sess-")), false, "session ids are not logged");
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test("⑪ only exec.agent.session.id: the fallback supplies the same third argument", async () => {
+  const sink = [];
+  const { ctx, registered, disposers } = fakeCtx();
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("session-fallback") }, {
+      createInstance: recordingCreateInstance(sink),
+    });
+    const status = toolNamed(registered, "wg_status");
+
+    await status.execute({}, { agent: { session: { id: "sess-fallback" } } });
+    const calls = sink[0];
+    assert.equal(calls[0].name, "wg_status");
+    assert.deepEqual(calls[0].args, {});
+    assert.deepEqual(calls[0].scope, { session: "sess-fallback" }, "exec.agent.session.id is used when agent.id is absent");
+    assert.equal(calls[0].argc, 3);
+
+    // agent.id present but not a string, session.id usable: the fallback still applies.
+    await status.execute({}, { agent: { id: 123, session: { id: "sess-rescued" } } });
+    assert.equal(calls[1].argc, 3);
+    assert.deepEqual(calls[1].scope, { session: "sess-rescued" });
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test("⑫ no usable session id (exec missing/empty/frozen/non-string/empty-string): callTool keeps exactly two arguments", async () => {
+  const sink = [];
+  const { ctx, registered, disposers, logs } = fakeCtx();
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("session-none") }, {
+      createInstance: recordingCreateInstance(sink),
+    });
+    const chat = toolNamed(registered, "wg_chat");
+
+    // 1) no exec at all (a test calling execute(args) directly, as the older tests do)
+    await chat.execute({ text: "a" });
+    // 2) exec present but empty — frozen, to prove the plugin only ever reads it
+    await chat.execute({ text: "b" }, Object.freeze({}));
+    // 3) agent present without an id
+    await chat.execute({ text: "c" }, { agent: {} });
+    // 4) agent.id is not a string
+    await chat.execute({ text: "d" }, { agent: { id: 123 } });
+    // 5) empty string is not a usable id either
+    await chat.execute({ text: "e" }, { agent: { id: "" } });
+
+    const calls = sink[0];
+    assert.equal(calls.length, 5);
+    const sent = ["a", "b", "c", "d", "e"];
+    calls.forEach((call, index) => {
+      assert.equal(call.name, "wg_chat", "tool name unchanged");
+      assert.deepEqual(call.args, { text: sent[index] }, "args forwarded verbatim");
+      assert.equal(call.scope, undefined, "no scope object travels without a usable session id");
+      assert.equal(call.argc, 2, "exactly two arguments, verbatim as before M13");
+    });
+    assert.equal(logs.some((line) => line.includes("sess-")), false, "no session id is logged on the fallback path either");
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test("⑬ throw and timeout paths behave exactly as before, with or without a session id", async () => {
+  // Throw path: a rejecting callTool propagates the same error; the call shape follows the exec.
+  {
+    const sink = [];
+    const { ctx, registered, disposers } = fakeCtx();
+    try {
+      await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("session-throw") }, {
+        createInstance: recordingCreateInstance(sink, () => {
+          throw new Error("boom");
+        }),
+      });
+      const chat = toolNamed(registered, "wg_chat");
+      await assert.rejects(chat.execute({ text: "x" }), /boom/, "no-exec rejection unchanged");
+      await assert.rejects(chat.execute({ text: "x" }, { agent: { id: "sess-throw" } }), /boom/, "exec rejection unchanged");
+      assert.equal(sink[0][0].argc, 2);
+      assert.equal(sink[0][1].argc, 3);
+    } finally {
+      for (const dispose of disposers) await dispose();
+    }
+  }
+  // Timeout path: config.toolCallTimeoutMs still cuts a hung call, and the scope traveled with it.
+  {
+    const sink = [];
+    const { ctx, registered, disposers } = fakeCtx();
+    try {
+      await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("session-timeout"), toolCallTimeoutMs: 25 }, {
+        createInstance: recordingCreateInstance(sink, () => new Promise(() => {})),
+      });
+      const chat = toolNamed(registered, "wg_chat");
+      await assert.rejects(chat.execute({ text: "y" }, { agent: { id: "sess-hang" } }), /timed out after 25ms/);
+      assert.equal(sink[0][0].argc, 3);
+      assert.deepEqual(sink[0][0].scope, { session: "sess-hang" }, "the scope still traveled with the hung call");
+    } finally {
+      for (const dispose of disposers) await dispose();
+    }
   }
 });

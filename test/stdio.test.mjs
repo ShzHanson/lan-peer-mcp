@@ -122,6 +122,8 @@ test("stdio handshake: initialize / initialized / tools/list / tools/call wg_sta
       listed.result.tools.map((tool) => tool.name),
       [
         "wg_status",
+        "wg_groups",
+        "wg_use",
         "wg_chat",
         "wg_create",
         "wg_invite",

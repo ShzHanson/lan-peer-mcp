@@ -125,6 +125,8 @@ export function buildInitializeResult(protocolVersion) {
  * be unknown or arrive corrupted. 资源撤销（PLAN §3.1 运期第二期定稿）opens two: only the owner
  * may revoke (not-owner), and a revoked id answers resource-revoked — "was there, taken back" —
  * distinct from resource-not-found. Caller mistakes on this plane stay -32602 (see callerFault).
+ * M13 (PLAN §6.7 多组) opens two: a wg_use selector can name no group of this instance
+ * (unknown-group) or name several (ambiguous-group).
  */
 export const TOOL_ERROR_CODES = Object.freeze([
   "peer-unreachable",
@@ -139,6 +141,8 @@ export const TOOL_ERROR_CODES = Object.freeze([
   "token-reused",
   "not-owner",
   "resource-revoked",
+  "unknown-group",
+  "ambiguous-group",
 ]);
 
 const PEER_ID_SCHEMA = Object.freeze({
@@ -152,12 +156,44 @@ const TASK_ID_SCHEMA = Object.freeze({
   description: "Task id returned by wg_spawn; optional there, required here.",
 });
 
+/**
+ * M13 (PLAN §6.7): the optional group selector shared by every tool that acts on ONE group of
+ * this instance. The composition layer (lib/instance.mjs) consumes it before the tool body runs,
+ * so no tool implementation ever reads it — it only travels in the advertised inputSchema.
+ */
+const GROUP_SCHEMA = Object.freeze({
+  type: "string",
+  description:
+    "Optional — which work group of this instance to act on (full workGroupId, a unique prefix of it, or the group's unique project name); omit for the current group.",
+});
+
 export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_status",
     description:
-      "Report this machine's identity in the work group: instanceId is stable for this install, runId identifies this MCP process. workGroup is null until this machine joins a group, then carries workGroupId, projectName, role and one row per member (status pending|active|offline plus lastSeenAt). Member names may appear; filesystem paths never do.",
+      "Report this machine's identity in the work group: instanceId is stable for this install, runId identifies this MCP process. workGroup is null until this machine joins a group, then carries workGroupId, projectName, role and one row per member (status pending|active|offline plus lastSeenAt). On an instance that belongs to several work groups the payload also carries groups (every group of this instance) and current (the calling scope's current group). Member names may appear; filesystem paths never do.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
+  }),
+  Object.freeze({
+    name: "wg_groups",
+    description:
+      "Multi-group plane, no arguments. List every work group this instance belongs to: workGroupId, project name, role (leader|member), whether it is the calling scope's current group, member counts by status (active, pending, offline) and task counts by status. With a single group this answers exactly that one group, so nothing changes for a single-group instance. Switch the current group with wg_use; individual tools accept an optional group argument to act on another group without switching. No filesystem path is ever returned.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  }),
+  Object.freeze({
+    name: "wg_use",
+    description:
+      "Multi-group plane. Switch which work group subsequent calls in this calling scope act on by default: pass the full workGroupId, a unique prefix of it (at least 4 characters) or the group's unique project name. Returns { ok, current, workGroup }, where workGroup is the same view wg_status reports for that group; a selector that matches no group of this instance answers the structured error unknown-group, one that matches several answers ambiguous-group. wg_create and wg_join set the current group themselves; pass group:... on individual tools to act across groups without switching.",
+    inputSchema: {
+      type: "object",
+      properties: { group: { type: "string", description: "The work group to make current: full workGroupId, a unique prefix of it (at least 4 characters), or the group's unique project name." } },
+      required: ["group"],
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_chat",
@@ -205,6 +241,7 @@ export const TOOLS = Object.freeze([
           type: "string",
           description: "Optional http://host:port override when the address stored at pairing time is wrong.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["peerId"],
       additionalProperties: false,
@@ -213,8 +250,12 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_invite_code",
     description:
-      "Leader side, no arguments. Hand out a fresh one-shot 6-digit pairing code (10 minute TTL) for the CURRENT work group, so a brand-new unpaired machine can still get in after creation: it runs wg_join({ code, endpoint }) with this leader's endpoint, shows up as pending, and becomes active after wg_approve — the same flow as the code wg_create returned at group creation. Only one code lives at a time: issuing a new one retires the previous code, and a code is burned by the first successful redeem. Leader-only: run wg_create on this machine first.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Leader side. The optional group argument selects which work group of this instance to issue the code for (see wg_groups); omit it for the current group. Hand out a fresh one-shot 6-digit pairing code (10 minute TTL) for that work group, so a brand-new unpaired machine can still get in after creation: it runs wg_join({ code, endpoint }) with this leader's endpoint, shows up as pending, and becomes active after wg_approve — the same flow as the code wg_create returned at group creation. Only one code lives at a time for the whole instance: issuing a new one retires the previous code, and a code is burned by the first successful redeem. Leader-only: run wg_create on this machine first.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_approve",
@@ -222,7 +263,7 @@ export const TOOLS = Object.freeze([
       "Leader side, human approval slot: move one pending member to active. A heartbeat does not approve anybody. Not implemented in M2: rejecting, kicking out or blocking a member — an unapproved member simply stays pending.",
     inputSchema: {
       type: "object",
-      properties: { peerId: PEER_ID_SCHEMA },
+      properties: { peerId: PEER_ID_SCHEMA, group: GROUP_SCHEMA },
       required: ["peerId"],
       additionalProperties: false,
     },
@@ -277,6 +318,7 @@ export const TOOLS = Object.freeze([
           description:
             "M10: which model may run this task, as \"provider/model\" (optional \"@reasoning\" suffix). The member only wakes models on its own allowlist; anything else comes back as model-not-allowed in the report.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["peerId", "title", "instruction"],
       additionalProperties: false,
@@ -292,6 +334,7 @@ export const TOOLS = Object.freeze([
         peerId: PEER_ID_SCHEMA,
         taskId: TASK_ID_SCHEMA,
         reason: { type: "string", maxLength: 500, description: "Optional short reason, kept in the ledger." },
+        group: GROUP_SCHEMA,
       },
       required: ["peerId", "taskId"],
       additionalProperties: false,
@@ -311,6 +354,7 @@ export const TOOLS = Object.freeze([
           maxLength: TASK_INSTRUCTION_MAX_CHARS,
           description: "The corrected instruction, appended to the task's corrections.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["peerId", "taskId", "instruction"],
       additionalProperties: false,
@@ -319,8 +363,12 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_tasks",
     description:
-      "Member side. Pull this machine's queue from the leader and return it: tasks that are assigned, running or interrupted and still owe a report for their current attempt, at most 20, oldest first. The pull is also the delivery moment — the leader promotes work queued while this machine was offline from pending to assigned — and it re-sends any report the leader never acknowledged, deduped on (taskId, attemptSeq). On the leader it returns the ledger view of every task handed out. Filesystem paths never appear.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Member side. The optional group argument selects which work group's queue to pull (see wg_groups); omit it for the current group. Pull this machine's queue from the leader and return it: tasks that are assigned, running or interrupted and still owe a report for their current attempt, at most 20, oldest first. The pull is also the delivery moment — the leader promotes work queued while this machine was offline from pending to assigned — and it re-sends any report the leader never acknowledged, deduped on (taskId, attemptSeq). On the leader it returns the ledger view of every task handed out. Filesystem paths never appear.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_report",
@@ -335,6 +383,7 @@ export const TOOLS = Object.freeze([
           maxLength: TASK_REPORT_MAX_CHARS,
           description: "What the member did, and anything the leader must know.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["taskId", "text"],
       additionalProperties: false,
@@ -351,6 +400,7 @@ export const TOOLS = Object.freeze([
           type: "string",
           description: "Absolute or relative path of a local regular file to register.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["path"],
       additionalProperties: false,
@@ -359,8 +409,12 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_resources",
     description:
-      "Provider side. List the resources this machine registered: resourceId, filename, bytes, sha256, registeredAt and expiresAt. Expired entries are dropped (and their bytes deleted) before the list is built. Filesystem paths never appear.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Provider side. The optional group argument selects which work group's registrations to list (see wg_groups); omit it for the current group. List the resources this machine registered: resourceId, filename, bytes, sha256, registeredAt and expiresAt. Expired entries are dropped (and their bytes deleted) before the list is built. Filesystem paths never appear.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_request_resource",
@@ -374,6 +428,7 @@ export const TOOLS = Object.freeze([
           pattern: "^[0-9a-zA-Z_-]{8,64}$",
           description: "The resourceId from wg_catalog.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["resourceId"],
       additionalProperties: false,
@@ -391,6 +446,7 @@ export const TOOLS = Object.freeze([
           pattern: "^[0-9a-zA-Z_-]{8,64}$",
           description: "The resourceId from wg_resources (this machine's own registration).",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["resourceId"],
       additionalProperties: false,
@@ -399,14 +455,22 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_catalog",
     description:
-      "Leader side. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. A resource its owner revoked stays listed with revoked:true and revokedAt until its normal expiry (transparent and auditable; it can no longer be fetched — the leader stops issuing tokens for it). No paths and no tokens ever appear here.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Leader side. The optional group argument selects which work group of this instance to catalog (see wg_groups); omit it for the current group. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. A resource its owner revoked stays listed with revoked:true and revokedAt until its normal expiry (transparent and auditable; it can no longer be fetched — the leader stops issuing tokens for it). No paths and no tokens ever appear here.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_summary",
     description:
-      "Leader side. Print this group's progress for a human as a fixed-order text list: work group name / id / role and current stage, every member with status and lastSeenAt, task counts overall and per member (pending, assigned, running, reported, interrupted, done), resource count and total bytes, how many members wait for approval, and the newest timestamp the state itself carries. Deterministic and model-free: the same state prints byte-identical text — no model call, no generated field, no network, the text is a pure function of the current view (the one thing that ages by itself is member liveness: a silent member turns offline after 6 seconds, and that is a state change, not a formatting artifact). Returns { ok, summaryText, stats }, where stats carries the same numbers in structured form from the same computation. No path, no token, and no instruction or report body ever appears: bodies are counted, never quoted.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Leader side. The optional group argument selects which group's progress to print (see wg_groups); omit it for the current group. Print this group's progress for a human as a fixed-order text list: work group name / id / role and current stage, every member with status and lastSeenAt, task counts overall and per member (pending, assigned, running, reported, interrupted, done), resource count and total bytes, how many members wait for approval, and the newest timestamp the state itself carries. Deterministic and model-free: the same state prints byte-identical text — no model call, no generated field, no network, the text is a pure function of the current view (the one thing that ages by itself is member liveness: a silent member turns offline after 6 seconds, and that is a state change, not a formatting artifact). Returns { ok, summaryText, stats }, where stats carries the same numbers in structured form from the same computation. No path, no token, and no instruction or report body ever appears: bodies are counted, never quoted.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_stage_close",
@@ -425,6 +489,7 @@ export const TOOLS = Object.freeze([
           maxLength: STAGE_NAME_MAX_CHARS,
           description: "Optional name of the stage that opens next; recorded as the group's currentStage.",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["stageName"],
       additionalProperties: false,
@@ -433,14 +498,22 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_leave",
     description:
-      "Member side, no arguments. Leave this work group for good: the leader is told (POST /v1/wg/leave with reason \"left\", so this machine's row stays in the table with status \"left\" and no heartbeat can revive it), then the local wg.json is archived to <stateDir>/wg.left-<ts>.json and dropped — the identity (instanceId) and the pairing table are NOT touched, so this machine can join another group later. Order matters: the local exit always happens, a leader that cannot be reached only makes the reply say delivered:false (with delivery.code peer-unreachable / peer-refused / not-paired). Returns { ok, left:true, workGroupId, delivered, delivery, archived }. A leader cannot leave its own group — it runs wg_disband instead. No path is ever returned.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Member side. The optional group argument selects which work group to leave (see wg_groups); omit it for the current group. Leave this work group for good: the leader is told (POST /v1/wg/leave with reason \"left\", so this machine's row stays in the table with status \"left\" and no heartbeat can revive it), then the local wg.json is archived to <stateDir>/wg.left-<ts>.json and dropped — the identity (instanceId) and the pairing table are NOT touched, so this machine can join another group later. Order matters: the local exit always happens, a leader that cannot be reached only makes the reply say delivered:false (with delivery.code peer-unreachable / peer-refused / not-paired). Returns { ok, left:true, workGroupId, delivered, delivery, archived }. A leader cannot leave its own group — it runs wg_disband instead. No path is ever returned.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_disband",
     description:
-      "Leader side, no arguments. End the work group: first pack wg.json + tasks.json + resources-index.json into <stateDir>/disbanded/<workGroupId>.json (0600) so nothing is lost, then send POST /v1/wg/disband to every member whose status is not \"left\", then drop this machine's group state (wg.json, the task ledger and the resource catalog; identity and the pairing table stay). Each member that receives it archives its own wg.json, forgets the group and records lastDisbanded in <stateDir>/disbanded.json — which is what wg_status.workGroup.lastDisbanded shows afterwards, on both sides. A member that is offline or refuses is listed with delivered:false and NEVER blocks the disband. Returns { ok, disbanded:true, workGroupId, snapshot:{ workGroupId, projectName, disbandedAt, tasks, resources, members }, notified:[{ peerId, delivered, code }] }. No path is ever returned.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "Leader side. The optional group argument selects which work group to end (see wg_groups); omit it for the current group. End the work group: first pack wg.json + tasks.json + resources-index.json into <stateDir>/disbanded/<workGroupId>.json (0600) so nothing is lost, then send POST /v1/wg/disband to every member whose status is not \"left\", then drop this machine's group state (wg.json, the task ledger and the resource catalog; identity and the pairing table stay). Each member that receives it archives its own wg.json, forgets the group and records lastDisbanded in <stateDir>/disbanded.json — which is what wg_status.workGroup.lastDisbanded shows afterwards, on both sides. A member that is offline or refuses is listed with delivered:false and NEVER blocks the disband. Returns { ok, disbanded:true, workGroupId, snapshot:{ workGroupId, projectName, disbandedAt, tasks, resources, members }, notified:[{ peerId, delivered, code }] }. No path is ever returned.",
+    inputSchema: {
+      type: "object",
+      properties: { group: GROUP_SCHEMA },
+      additionalProperties: false,
+    },
   }),
   Object.freeze({
     name: "wg_transfer_leader",
@@ -453,6 +526,7 @@ export const TOOLS = Object.freeze([
           type: "string",
           description: "instanceId of the member that becomes the new leader (wg_status lists them).",
         },
+        group: GROUP_SCHEMA,
       },
       required: ["peerId"],
       additionalProperties: false,
@@ -570,6 +644,9 @@ export function transportView(ctx) {
     listening: self.listening === true,
     port: Number.isFinite(self.port) ? self.port : 0,
     reason: typeof self.reason === "string" && self.reason !== "" ? self.reason : null,
+    // M13 A1b：端点是实例级事实 —— 同实例的另一进程持有端口时，组合层在 self 上标
+    // heldBy:"another-process"，这里原样带出去；单进程场景没有这个键，形状逐字不变。
+    ...(typeof self.heldBy === "string" && self.heldBy !== "" ? { heldBy: self.heldBy } : {}),
   };
 }
 
@@ -596,7 +673,7 @@ export function buildStatusPayload(ctx) {
     typeof ctx.tasks?.summary === "function"
       ? ctx.tasks.summary()
       : { total: 0, byStatus: Object.freeze({}), items: [] };
-  return {
+  const payload = {
     ok: true,
     identity: {
       instanceId: identity.instanceId,
@@ -625,6 +702,15 @@ export function buildStatusPayload(ctx) {
         ? ctx.waking.stats()
         : { enabled: false, running: 0, attempted: 0, lastAt: null, lastCode: null },
   };
+  // M13 (PLAN §6.7 第7条 + 兼容性硬约束)：wg_status 顶层的 groups（本实例全部组的清单）与
+  // current（调用域当前组）仅当实例同时在多个组时才出现 —— `multi` 是 context().groups 契约
+  // 里的 getter（在组运行时数 > 1）。单组实例（含还没建组）的载荷与从前逐字一致：wg_status
+  // 是每个 agent 都会调的工具，不做计划外的形状变化。
+  if (ctx.groups && ctx.groups.multi === true) {
+    payload.groups = ctx.groups.list();
+    payload.current = ctx.groups.current;
+  }
+  return payload;
 }
 
 function toolChat(input, ctx) {
@@ -670,7 +756,9 @@ function toolCreate(input, ctx) {
     if (err instanceof WorkGroupError) throw new InvalidParamsError(`${err.code}: ${err.message}`);
     throw err;
   }
-  const pairCode = ctx.pairCodeStore.issue();
+  // M13 (PLAN §6.7 第5条)：码带上签发它的组 —— 组合层据此让 /v1/pair 回码所属的组。
+  // 旧 pairCodeStore 忽略这个参数（多参无害），单组行为不变。
+  const pairCode = ctx.pairCodeStore.issue({ workGroupId: created.workGroupId });
   ctx.log?.(`wg_create workGroupId=${created.workGroupId} (pairing code issued, expires ${pairCode.expiresAt})`);
   return textResult({
     ok: true,
@@ -746,7 +834,8 @@ function toolInviteCode(input, ctx) {
   if (!state || state.role !== "leader") {
     throw new InvalidParamsError("wg_invite_code is leader-only; run wg_create on this machine first");
   }
-  const pairCode = ctx.pairCodeStore.issue();
+  // M13 (PLAN §6.7 第5条)：同 wg_create —— 码带上它所属的这个 leader 组。
+  const pairCode = ctx.pairCodeStore.issue({ workGroupId: state.workGroupId });
   ctx.log?.(`wg_invite_code workGroupId=${state.workGroupId} (pairing code issued, expires ${pairCode.expiresAt})`);
   return textResult({
     ok: true,
@@ -829,6 +918,25 @@ async function toolJoin(input, ctx) {
     inboundSecret: mySecret,
     outboundSecret: pairing.secret,
   });
+
+  // M13 (PLAN §6.7 第4条)：配对已经发生（双方密钥已轮换，配对表必须刷新），但如果本实例已经
+  // 是这个组的成员，就不再调 /v1/wg/join、也不写槽位 —— 只把调用域的当前组切过去再回报。
+  // 没有 groups 视图的单组实例走不到这里，行为与从前逐字一致。
+  const slot = typeof ctx.groups?.memberSlot === "function" ? ctx.groups.memberSlot(pairing.workGroupId) : null;
+  if (slot) {
+    ctx.groups?.use?.(pairing.workGroupId);
+    ctx.log?.(`wg_join workGroupId=${pairing.workGroupId} already a member; switched current group, join skipped`);
+    return textResult({
+      ok: true,
+      joined: false,
+      already: true,
+      workGroup: {
+        workGroupId: pairing.workGroupId,
+        projectName: typeof pairing.projectName === "string" ? pairing.projectName : null,
+        role: "member",
+      },
+    });
+  }
 
   const { status, reply } = await ctx.transport.join({
     peer: { peerId: record.peerId, outboundSecret: record.outboundSecret, endpoint },
@@ -1040,6 +1148,7 @@ async function toolReport(input, ctx) {
  *     stages: { snapshot, append, last }, summary() -> { summaryText, stats }, stageClose({ stageName, nextStage }),
  *     self: { port, listening, reason }, now?: () => number,
  *     protocolVersion?: string,
+ *     groups?: { multi, current, list(), use(selector), view(selector), memberSlot(workGroupId) },
  *     log?: (line: string) => void }
  * Everything that talks to the network returns a Promise; the rest returns its result directly.
  */
@@ -1052,6 +1161,10 @@ export function callTool(name, args, ctx) {
       requireRuntime(ctx);
       if (!ctx.chatStore) throw new RuntimeNotReadyError();
       return textResult(buildStatusPayload(ctx));
+    case "wg_groups":
+      return toolGroups(input, ctx);
+    case "wg_use":
+      return toolUse(input, ctx);
     case "wg_chat":
       return toolChat(input, ctx);
     // 三个"让别人来"的工具必须先有一个能收包的监听口，否则只回 transport-unavailable。
@@ -1358,6 +1471,110 @@ function toolPanel(_input, ctx) {
     return textResult({ ok: false, reason: typeof view?.reason === "string" ? view.reason : "unavailable" });
   }
   return textResult({ ok: true, listening: true, port: view.port, urlPath: view.urlPath });
+}
+
+// --- M13: the multi-group plane (PLAN §6.7 工具面) ---------------------------------
+
+/**
+ * context.groups is the composition layer's view of "which groups does this instance belong to"
+ * (built by lib/instance.mjs): { multi, current, list(), use(selector), view(selector),
+ * memberSlot(workGroupId) }. Existing single-group contexts carry no groups at all — every
+ * helper here then falls back to the plain single-group runtime, so a single-group instance
+ * answers exactly what it answered before M13.
+ */
+
+// PLAN §6.7 第2条：id 前缀选择器至少这么长才参与匹配（防呆：太短的前缀歧义风险高）。
+const GROUP_SELECTOR_MIN_PREFIX = 4;
+
+/**
+ * Best-effort member counts for the single-group fallback listing. status() rows already carry
+ * the computed status; a hand-rolled fake context may not — memberStatus recomputes and never
+ * throws. Rows with any other status (e.g. "left") simply do not count.
+ */
+function fallbackMemberCounts(ctx, view) {
+  const counts = { active: 0, pending: 0, offline: 0 };
+  const members = Array.isArray(view?.members) ? view.members : [];
+  for (const member of members) {
+    const status = typeof member?.status === "string" ? member.status : memberStatus(member, clock(ctx));
+    if (status === "active" || status === "pending" || status === "offline") counts[status] += 1;
+  }
+  return counts;
+}
+
+/** Best-effort task counts for the fallback listing; a context without a task runtime reads 0. */
+function fallbackTaskCounts(ctx) {
+  const tasks = typeof ctx.tasks?.summary === "function" ? ctx.tasks.summary() : null;
+  return { total: tasks?.total ?? 0, byStatus: tasks?.byStatus ?? {} };
+}
+
+/** The wg_groups answer without a groups view: this one group, or nothing. */
+function fallbackGroupsListing(ctx) {
+  const view = typeof ctx.workGroup?.status === "function" ? ctx.workGroup.status() : null;
+  if (!view) return { current: null, multi: false, groups: [] };
+  return {
+    current: typeof view.workGroupId === "string" ? view.workGroupId : null,
+    multi: false,
+    groups: [
+      {
+        group: view.workGroupId,
+        name: view.projectName,
+        role: view.role,
+        current: true,
+        members: fallbackMemberCounts(ctx, view),
+        tasks: fallbackTaskCounts(ctx),
+      },
+    ],
+  };
+}
+
+function toolGroups(_input, ctx) {
+  requireRuntime(ctx);
+  if (!ctx.groups) return textResult({ ok: true, ...fallbackGroupsListing(ctx) });
+  return textResult({
+    ok: true,
+    current: ctx.groups.current ?? null,
+    multi: ctx.groups.multi === true,
+    groups: ctx.groups.list(),
+  });
+}
+
+/**
+ * wg_use without a groups view can only ever mean the instance's one group: the selector matches
+ * it by full id, by a prefix of at least GROUP_SELECTOR_MIN_PREFIX characters, or by exact
+ * project name. Anything else is unknown-group (a single group is never ambiguous).
+ */
+function fallbackUseMatches(view, selector) {
+  if (!view || typeof selector !== "string") return false;
+  if (typeof view.workGroupId === "string") {
+    if (view.workGroupId === selector) return true;
+    if (selector.length >= GROUP_SELECTOR_MIN_PREFIX && view.workGroupId.startsWith(selector)) return true;
+  }
+  return typeof view.projectName === "string" && view.projectName === selector;
+}
+
+function toolUse(input, ctx) {
+  requireRuntime(ctx);
+  const selector = input.group;
+  if (typeof selector !== "string" || selector.trim() === "") {
+    throw new InvalidParamsError("wg_use requires a non-empty string 'group'");
+  }
+  if (!ctx.groups || typeof ctx.groups.use !== "function") {
+    const view = typeof ctx.workGroup?.status === "function" ? ctx.workGroup.status() : null;
+    if (!fallbackUseMatches(view, selector)) {
+      return errorResult("unknown-group", `no work group of this instance matches '${selector}'`);
+    }
+    return textResult({ ok: true, current: view.workGroupId, workGroup: view });
+  }
+  const out = ctx.groups.use(selector);
+  if (!out || out.ok !== true) {
+    const code = out?.error === "ambiguous-group" ? "ambiguous-group" : "unknown-group";
+    const message =
+      code === "ambiguous-group"
+        ? `more than one work group of this instance matches '${selector}'; pass the full workGroupId`
+        : `no work group of this instance matches '${selector}'`;
+    return errorResult(code, message);
+  }
+  return textResult({ ok: true, current: out.workGroupId, workGroup: ctx.groups.view(out.workGroupId) });
 }
 
 // --- dispatch ---

@@ -91,14 +91,16 @@ test("SERVER_VERSION 单源：与 package.json 的 version 相等（升版只动
 
 // 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），M11 又加了
 // wg_invite_code（PLAN §6.6，对既有组重发一次性配对码），M7 再加 wg_panel（PLAN §6.1，本地只读
-// Web 看板的取址工具），断言仍是**精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，
-// 不会被 "包含" 之类的宽松比较放过。
-test("TOOLS is the exact tool table: twenty-three named tools with object inputSchema", () => {
+// Web 看板的取址工具），M13 加 wg_groups / wg_use（PLAN §6.7 单实例多组的工具面），断言仍是
+// **精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，不会被 "包含" 之类的宽松比较放过。
+test("TOOLS is the exact tool table: twenty-five named tools with object inputSchema", () => {
   assert.ok(Array.isArray(TOOLS));
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
     [
       "wg_status",
+      "wg_groups",
+      "wg_use",
       "wg_chat",
       "wg_create",
       "wg_invite",
@@ -191,6 +193,8 @@ test("handleMessage: initialize / ping / tools/list", () => {
   const listed = handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" });
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), [
     "wg_status",
+    "wg_groups",
+    "wg_use",
     "wg_chat",
     "wg_create",
     "wg_invite",

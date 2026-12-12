@@ -133,8 +133,14 @@ export function createPeerServer({
   resourceIndex = null,
   tokenUses = null,
   stageStore = null,
-  // M6: the member half of a disband (one record per group this machine lost).
+  // M6: the member half of a disband (one record per group this machine lost). M13 R2：顶层这份
+  // 是实例级的 disbanded.json 本身（= 不带槽位键的旧口径）；组包里带的是该槽位的包装。
   disbandStore = null,
+  // M13（PLAN §6.7 设计 6）：多组解析器 { byWorkGroupId(id) → 组 store 包 | null, all() → 包[] }，
+  // 包 = { workGroupStore, taskStore, resourceStore, resourceIndex, tokenUses, stageStore,
+  // disbandStore }。peerStore / pairCodeStore 是实例级共享，照旧走顶层参数。不传时内部包成
+  // 「只有一个组」的解析器，13 个旧测试文件的「一袋子 store」签名逐字兼容。
+  groups = null,
   now = Date.now,
   requireEncryption = true,
   log = () => {},
@@ -147,6 +153,58 @@ export function createPeerServer({
   const nonces = createNonceStore({ now });
   // One-shot bookkeeping for served resource tokens; bounded by their own exp.
   const uses = tokenUses ?? createTokenUseStore({ now });
+
+  // M13：顶层 store 包成默认组包（旧签名 = 唯一的组；多组时它通常就是 primary 槽位）。
+  // R2：disbandStore 也在包里 —— 旧签名下就是顶层那份本身，成员侧解散的行为逐字不变。
+  const defaultBag = {
+    workGroupStore,
+    taskStore,
+    resourceStore,
+    resourceIndex,
+    tokenUses: uses,
+    stageStore,
+    disbandStore,
+  };
+
+  /** 本机此刻的全部组包（稳定顺序，由解析器决定）。旧签名：有组就是这一个，没组就是空。 */
+  function allBags() {
+    if (groups) {
+      const list = typeof groups.all === "function" ? groups.all() : [];
+      return Array.isArray(list) ? list.filter((bag) => isObject(bag)) : [];
+    }
+    return workGroupStore.raw() ? [defaultBag] : [];
+  }
+
+  /** 按 id 找组包；旧签名下只有顶层那个组能命中，找不到回 null（路由层回 workgroup-mismatch）。 */
+  function bagById(id) {
+    if (groups) {
+      if (typeof id !== "string" || id === "") return null;
+      const bag = typeof groups.byWorkGroupId === "function" ? groups.byWorkGroupId(id) : null;
+      return isObject(bag) ? bag : null;
+    }
+    const state = workGroupStore.raw();
+    return state && state.workGroupId === id ? defaultBag : null;
+  }
+
+  /**
+   * M13：带 workGroupId 的路由先按 body.workGroupId 找组。id 在场但找不到组 → 现状口径的
+   * workgroup-mismatch；id 缺席（旧客户端写法）→ 默认组包，handler 里原有的校验原样生效
+   * （heartbeat 依旧 400 bad-request，其余依旧按顶层组比对出 mismatch）。
+   */
+  function bagForBody(res, auth, body) {
+    // 旧签名（无 groups 解析器）不做任何拦截：handler 拿默认组包自己判定，逐字兼容。
+    if (!groups) return defaultBag;
+    const id = body?.workGroupId;
+    if (typeof id === "string" && id !== "") {
+      const bag = bagById(id);
+      if (!bag) {
+        send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+        return null;
+      }
+      return bag;
+    }
+    return defaultBag;
+  }
 
   function headersOf(req) {
     return req.headers ?? {};
@@ -260,7 +318,10 @@ export function createPeerServer({
       inboundSecret, // 我新生成、对方签给我用的 key
       pairedAt: new Date(now()).toISOString(),
     });
-    const group = workGroupStore.status();
+    // M13（PLAN §6.7 调查④）：响应回「配对码所属的组」；码没带组（旧调用方）时回落到顶层
+    // 工作组 —— 旧口径逐字不变，多组时也只是把「唯一那个组」换成了「码上写的那个组」。
+    const codeBag = typeof redeemed.workGroupId === "string" && redeemed.workGroupId !== "" ? bagById(redeemed.workGroupId) : null;
+    const group = codeBag ? codeBag.workGroupStore.status() : workGroupStore.status();
     return send(res, 200, {
       ok: true,
       secret: inboundSecret,
@@ -272,7 +333,7 @@ export function createPeerServer({
     });
   }
 
-  function wgJoin(res, auth, body) {
+  function wgJoin(res, auth, body, g) {
     const { workGroupId, projectName, leader } = body;
     if (typeof workGroupId !== "string" || workGroupId === "") {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
@@ -283,12 +344,12 @@ export function createPeerServer({
     if (!leader || typeof leader !== "object" || typeof leader.instanceId !== "string") {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    const state = workGroupStore.raw();
+    const state = g.workGroupStore.raw();
     if (state && state.role === "leader") {
       if (state.workGroupId !== workGroupId) {
         return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
       }
-      const member = workGroupStore.addMember({ peerId: auth.peerId, name: auth.record.name });
+      const member = g.workGroupStore.addMember({ peerId: auth.peerId, name: auth.record.name });
       return send(
         res,
         200,
@@ -309,7 +370,7 @@ export function createPeerServer({
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
     // role 未定（没有组）或被邀请进同一个组 → 被邀请即入组（M2 的唯一 member 入组路径）
-    const joined = workGroupStore.joinAsMember({
+    const joined = g.workGroupStore.joinAsMember({
       workGroupId,
       projectName,
       leader: { peerId: auth.peerId, instanceId: leader.instanceId, name: leader.name },
@@ -332,17 +393,17 @@ export function createPeerServer({
   }
 
   /** The leader's queue for one member: promoting pending → assigned IS the delivery. */
-  function deliverable(peerId) {
-    if (!taskStore) return [];
-    taskStore.promotePending(peerId);
-    return taskStore.queue(peerId);
+  function deliverable(peerId, g) {
+    if (!g.taskStore) return [];
+    g.taskStore.promotePending(peerId);
+    return g.taskStore.queue(peerId);
   }
 
-  function wgHeartbeat(res, auth, body) {
+  function wgHeartbeat(res, auth, body, g) {
     if (typeof body.workGroupId !== "string") {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    const state = workGroupStore.raw();
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -351,7 +412,7 @@ export function createPeerServer({
     }
     // M10 闸 ①：心跳体可带 wakeModels（成员本机白名单，provider/model 字符串数组）——校验
     // 与清洗在 workGroupStore.touch 里做；字段缺席（旧客户端口径）时成员表保持现状。
-    const member = workGroupStore.touch(auth.peerId, { runId: body.runId, wakeModels: body.wakeModels });
+    const member = g.workGroupStore.touch(auth.peerId, { runId: body.runId, wakeModels: body.wakeModels });
     if (!member) return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     // 心跳即"上线"：重启后的第一次心跳就把离线期间排队的任务补发（PLAN §3.2 第 3 条）。
     const replay = replayableStages(state, body.sinceStage);
@@ -362,7 +423,7 @@ export function createPeerServer({
         ok: true,
         status: memberStatus(member, now()),
         lastSeenAt: member.lastSeenAt,
-        tasks: deliverable(auth.peerId),
+        tasks: deliverable(auth.peerId, g),
         // M5.1/M5.2: the stage plane rides the same beat. A member that missed wg_stage_close says
         // which stage it already holds (sinceStage, 0 when it has never seen one — that is also
         // the old-client default) and gets every closed stage it is missing back exactly once.
@@ -400,8 +461,8 @@ export function createPeerServer({
   }
 
   /** Member pulls its own queue. Same promotion as a heartbeat, without waiting for the next beat. */
-  function wgTasks(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgTasks(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -411,18 +472,18 @@ export function createPeerServer({
     if (!state.members[auth.peerId]) {
       return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     }
-    workGroupStore.touch(auth.peerId, { runId: body.runId });
+    g.workGroupStore.touch(auth.peerId, { runId: body.runId });
     return send(
       res,
       200,
-      { ok: true, workGroupId: state.workGroupId, tasks: deliverable(auth.peerId) },
+      { ok: true, workGroupId: state.workGroupId, tasks: deliverable(auth.peerId, g) },
       auth.secret,
     );
   }
 
   /** Member reports. The leader is authoritative and dedupes on (taskId, attemptSeq). */
-  function wgReport(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgReport(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -432,18 +493,18 @@ export function createPeerServer({
     if (!state.members[auth.peerId]) {
       return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     }
-    if (!taskStore) return send(res, 200, { ok: false, error: "no-task-ledger" }, auth.secret);
+    if (!g.taskStore) return send(res, 200, { ok: false, error: "no-task-ledger" }, auth.secret);
     const { taskId, attemptSeq, text } = body;
     if (typeof taskId !== "string" || typeof text !== "string" || [...text].length > TASK_REPORT_MAX_CHARS) {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    const task = taskStore.get(taskId);
+    const task = g.taskStore.get(taskId);
     if (!task || task.assigneePeerId !== auth.peerId) {
       return send(res, 200, { ok: false, error: "unknown-task" }, auth.secret);
     }
     let result;
     try {
-      result = taskStore.recordReport(taskId, { attemptSeq, text });
+      result = g.taskStore.recordReport(taskId, { attemptSeq, text });
     } catch (err) {
       if (err?.code === "stale-attempt") {
         return send(
@@ -471,8 +532,8 @@ export function createPeerServer({
   }
 
   /** Leader pushes one task record into this member's mirror (spawn / interrupt / correct). */
-  function wgTask(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgTask(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "member") {
       return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
     }
@@ -486,9 +547,9 @@ export function createPeerServer({
     if (task.workGroupId !== state.workGroupId) {
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
-    if (!taskStore) return send(res, 200, { ok: false, error: "no-task-ledger" }, auth.secret);
-    const merged = taskStore.merge([task]);
-    const stored = taskStore.get(task.taskId);
+    if (!g.taskStore) return send(res, 200, { ok: false, error: "no-task-ledger" }, auth.secret);
+    const merged = g.taskStore.merge([task]);
+    const stored = g.taskStore.get(task.taskId);
     return send(
       res,
       200,
@@ -504,8 +565,8 @@ export function createPeerServer({
   }
 
   /** Member → leader: "this resource of mine exists". Metadata only: bytes never leave the owner. */
-  function wgResource(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgResource(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -515,12 +576,12 @@ export function createPeerServer({
     if (!state.members[auth.peerId]) {
       return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     }
-    if (!resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
+    if (!g.resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
     const resource = isObject(body.resource) ? body.resource : null;
     if (!resource) return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     let entry;
     try {
-      entry = resourceIndex.upsert({
+      entry = g.resourceIndex.upsert({
         // The owner is the authenticated caller, never a field the caller can set.
         ownerPeerId: auth.peerId,
         resourceId: resource.resourceId,
@@ -533,7 +594,7 @@ export function createPeerServer({
       if (err instanceof ResourceStoreError) return send(res, 400, { ok: false, error: "bad-resource" }, auth.secret);
       throw err;
     }
-    workGroupStore.touch(auth.peerId, { runId: body.runId });
+    g.workGroupStore.touch(auth.peerId, { runId: body.runId });
     return send(
       res,
       200,
@@ -549,8 +610,8 @@ export function createPeerServer({
    * lost ack only ever marks the entry once. A non-owner gets a stable refusal and the catalog
    * row is untouched — the leader never force-revokes bytes it does not hold.
    */
-  function wgResourceRevoke(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgResourceRevoke(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -560,7 +621,7 @@ export function createPeerServer({
     if (!state.members[auth.peerId]) {
       return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     }
-    if (!resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
+    if (!g.resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
     const resourceId = body.resourceId;
     if (typeof resourceId !== "string" || !RESOURCE_ID_PATTERN.test(resourceId)) {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
@@ -569,13 +630,13 @@ export function createPeerServer({
     if (Number.isNaN(Date.parse(revokedAt))) {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    const entry = resourceIndex.get(resourceId);
+    const entry = g.resourceIndex.get(resourceId);
     if (!entry) return send(res, 200, { ok: false, error: "unknown-resource" }, auth.secret);
     if (entry.ownerPeerId !== auth.peerId) {
       return send(res, 200, { ok: false, error: "not-owner" }, auth.secret);
     }
-    const marked = resourceIndex.markRevoked({ resourceId, revokedAt });
-    workGroupStore.touch(auth.peerId, { runId: body.runId });
+    const marked = g.resourceIndex.markRevoked({ resourceId, revokedAt });
+    g.workGroupStore.touch(auth.peerId, { runId: body.runId });
     return send(
       res,
       200,
@@ -589,8 +650,8 @@ export function createPeerServer({
    * who owns it, is that owner reachable) and answers with endpoint + token + exp. The leader
    * moves no bytes: this reply IS the whole A1 relay.
    */
-  function wgResourceRequest(req, res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgResourceRequest(req, res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
@@ -604,8 +665,8 @@ export function createPeerServer({
     if (typeof resourceId !== "string" || !RESOURCE_ID_PATTERN.test(resourceId)) {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    if (!resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
-    const entry = resourceIndex.get(resourceId);
+    if (!g.resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
+    const entry = g.resourceIndex.get(resourceId);
     if (!entry) return send(res, 200, { ok: false, error: "unknown-resource" }, auth.secret);
     if (entry.revoked === true) {
       // 停发取用令牌（PLAN §3.1 资源撤销）：撤销过的 id 不再签 token，请求方拿到稳定的
@@ -625,7 +686,7 @@ export function createPeerServer({
     }
     if (!endpoint) return send(res, 200, { ok: false, error: "owner-unreachable" }, auth.secret);
     const issued = issueResourceToken({ resourceKey: state.resourceKey, resourceId, requesterPeerId: auth.peerId, now });
-    workGroupStore.touch(auth.peerId, { runId: body.runId });
+    g.workGroupStore.touch(auth.peerId, { runId: body.runId });
     return send(
       res,
       200,
@@ -665,21 +726,39 @@ export function createPeerServer({
     const match = /^Bearer[ ]+(.+)$/i.exec(rawAuth.trim());
     if (!match) return send(res, 401, { ok: false, error: "bad-token" });
     const token = match[1].trim();
-    const state = workGroupStore.raw();
-    const resourceKey = typeof state?.resourceKey === "string" ? state.resourceKey : "";
-    const checked = verifyResourceToken({ resourceKey, token, resourceId, nowMs: now() });
-    if (!checked.ok) return send(res, 401, { ok: false, error: checked.error });
-    if (!resourceStore) return send(res, 404, { ok: false, error: "not-found" });
-    const found = resourceStore.read(resourceId);
-    if (!found) return send(res, 404, { ok: false, error: "not-found" });
-    if (!uses.claim(token, checked.payload.exp)) return send(res, 409, { ok: false, error: "token-reused" });
-    res.writeHead(200, {
-      "content-type": "application/octet-stream",
-      "content-length": String(found.bytes.length),
-      "x-res-sha256": found.meta.sha256,
-      "cache-control": "no-store",
-    });
-    res.end(found.bytes);
+    // M13：逐组找这个资源，用它所在组的 resourceKey 验签（令牌是各组 leader 各自签发的）。
+    // 旧签名只有一个组，循环一遍就回到与原来逐字相同的判定顺序。
+    const candidates = allBags();
+    let firstFailure = null;
+    for (const g of candidates.length > 0 ? candidates : [defaultBag]) {
+      const state = g.workGroupStore.raw();
+      const resourceKey = typeof state?.resourceKey === "string" ? state.resourceKey : "";
+      const checked = verifyResourceToken({ resourceKey, token, resourceId, nowMs: now() });
+      if (!checked.ok) {
+        if (firstFailure === null) firstFailure = { status: 401, error: checked.error };
+        continue;
+      }
+      if (!g.resourceStore) {
+        if (firstFailure === null) firstFailure = { status: 404, error: "not-found" };
+        continue;
+      }
+      const found = g.resourceStore.read(resourceId);
+      if (!found) {
+        if (firstFailure === null) firstFailure = { status: 404, error: "not-found" };
+        continue;
+      }
+      if (!g.tokenUses.claim(token, checked.payload.exp)) return send(res, 409, { ok: false, error: "token-reused" });
+      res.writeHead(200, {
+        "content-type": "application/octet-stream",
+        "content-length": String(found.bytes.length),
+        "x-res-sha256": found.meta.sha256,
+        "cache-control": "no-store",
+      });
+      res.end(found.bytes);
+      return;
+    }
+    if (firstFailure) return send(res, firstFailure.status, { ok: false, error: firstFailure.error });
+    return send(res, 404, { ok: false, error: "not-found" });
   }
 
   /**
@@ -687,8 +766,8 @@ export function createPeerServer({
    * (wg_status.workGroup.lastStage reads the last line). Append-only: a repeated announcement is
    * a new line, never an overwrite, so the member keeps the whole stage trail.
    */
-  function wgStage(req, res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgStage(req, res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "member") {
       return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
     }
@@ -707,14 +786,14 @@ export function createPeerServer({
     if (summaryText !== null && summaryText.length > STAGE_SUMMARY_MAX_CHARS) {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
-    if (!stageStore) return send(res, 200, { ok: false, error: "no-stage-store" }, auth.secret);
-    const stored = stageStore.append({
+    if (!g.stageStore) return send(res, 200, { ok: false, error: "no-stage-store" }, auth.secret);
+    const stored = g.stageStore.append({
       index: stage.index,
       name,
       workGroupId: state.workGroupId,
       summaryText,
     });
-    workGroupStore.touchLeader();
+    g.workGroupStore.touchLeader();
     return send(
       res,
       200,
@@ -728,13 +807,13 @@ export function createPeerServer({
    * face — the member goes offline and may come back. The wg_leave tool sends reason:"left", which
    * is a permanent exit: the row stays, the status becomes "left", and no heartbeat can revive it.
    */
-  function wgLeave(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgLeave(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "leader") {
       return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
     }
     const permanent = body?.reason === "left";
-    const member = workGroupStore.leave(auth.peerId, { permanent });
+    const member = g.workGroupStore.leave(auth.peerId, { permanent });
     if (!member) return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
     return send(
       res,
@@ -744,9 +823,31 @@ export function createPeerServer({
     );
   }
 
+  /**
+   * M13：leave 的组包不在带 id 路由表里，单独一个找法 —— 请求体带 workGroupId 就只作用于
+   * 那个组（找不到回 workgroup-mismatch）；不带则在「该 peer 是成员」的组里找（旧客户端只
+   * 可能在一个组里，命中顺序即槽位稳定顺序），一个都没有 → 默认组包按现状口径回答。
+   */
+  function bagForLeave(res, auth, body) {
+    const id = body?.workGroupId;
+    if (typeof id === "string" && id !== "") {
+      const bag = bagById(id);
+      if (!bag) {
+        send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+        return null;
+      }
+      return bag;
+    }
+    for (const bag of allBags()) {
+      const state = bag.workGroupStore.raw();
+      if (state && state.role === "leader" && state.members[auth.peerId]) return bag;
+    }
+    return defaultBag;
+  }
+
   /** M6 (member half): the leader ended the group. Archive wg.json, forget it, keep the one line. */
-  function wgDisband(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgDisband(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "member") {
       return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
     }
@@ -756,11 +857,13 @@ export function createPeerServer({
     if (state.workGroupId !== body.workGroupId) {
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
-    if (!disbandStore) return send(res, 200, { ok: false, error: "no-disband-store" }, auth.secret);
+    // R2：记录走该槽位的那份包装（写盘盖上槽位键）；旧签名的组包里就是顶层这份，逐字不变。
+    const disbands = g.disbandStore ?? disbandStore;
+    if (!disbands) return send(res, 200, { ok: false, error: "no-disband-store" }, auth.secret);
     const at = new Date(now()).toISOString();
     // 和 wg_leave 同样的本地动作：先留副本，再忘掉这个组；然后记一行"哪个组没了"。
-    const archived = workGroupStore.archiveAndClear();
-    disbandStore.record({ workGroupId: state.workGroupId, at });
+    const archived = g.workGroupStore.archiveAndClear();
+    disbands.record({ workGroupId: state.workGroupId, at });
     return send(
       res,
       200,
@@ -774,8 +877,8 @@ export function createPeerServer({
    * resourceKey is checked first — without it the tokens the old leader already issued would no
    * longer verify here, so a half handover is refused outright instead of half adopted.
    */
-  function wgHandover(res, auth, body) {
-    const state = workGroupStore.raw();
+  function wgHandover(res, auth, body, g) {
+    const state = g.workGroupStore.raw();
     if (!state || state.role !== "member") {
       return send(res, 200, { ok: false, error: "not-member" }, auth.secret);
     }
@@ -796,7 +899,7 @@ export function createPeerServer({
     delete members[identity.instanceId];
     let adopted;
     try {
-      adopted = workGroupStore.adoptLeadership({
+      adopted = g.workGroupStore.adoptLeadership({
         workGroupId: state.workGroupId,
         projectName: body.projectName,
         resourceKey: body.resourceKey,
@@ -807,8 +910,8 @@ export function createPeerServer({
       if (err instanceof WorkGroupError) return send(res, 400, { ok: false, error: err.code }, auth.secret);
       throw err;
     }
-    const tasks = taskStore ? taskStore.adopt(body.tasks) : { adopted: 0 };
-    const resources = resourceIndex ? resourceIndex.adopt(body.resources) : { adopted: 0 };
+    const tasks = g.taskStore ? g.taskStore.adopt(body.tasks) : { adopted: 0 };
+    const resources = g.resourceIndex ? g.resourceIndex.adopt(body.resources) : { adopted: 0 };
     log(
       `wg/handover accepted workGroupId=${adopted.workGroupId} members=${Object.keys(members).length} tasks=${tasks.adopted} resources=${resources.adopted}`,
     );
@@ -826,8 +929,8 @@ export function createPeerServer({
     );
   }
 
-  function wgState(res, auth, query) {
-    const state = workGroupStore.raw();
+  function wgState(res, auth, query, g) {
+    const state = g.workGroupStore.raw();
     if (!state) return send(res, 200, { ok: false, error: "no-workgroup" }, auth.secret);
     if (state.role === "leader" && !state.members[auth.peerId]) {
       return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
@@ -835,7 +938,31 @@ export function createPeerServer({
     if (query.workGroupId && query.workGroupId !== state.workGroupId) {
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
-    return send(res, 200, { ok: true, workGroup: workGroupStore.status() }, auth.secret);
+    return send(res, 200, { ok: true, workGroup: g.workGroupStore.status() }, auth.secret);
+  }
+
+  /**
+   * M13：/v1/wg/state 的组包。带 ?workGroupId= → 该组（找不到回 mismatch）；不带 → 恰好一个
+   * 组时照旧用那个组，本机同时在多个组里 → 400 bad-request（必须点名要哪个组），没有组时
+   * 默认组包按现状口径答 no-workgroup。旧签名全程只有 defaultBag，行为逐字不变。
+   */
+  function bagForState(res, auth, query) {
+    const id = query?.workGroupId;
+    if (typeof id === "string" && id !== "") {
+      const bag = bagById(id);
+      if (!bag) {
+        send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+        return null;
+      }
+      return bag;
+    }
+    const bags = allBags();
+    if (bags.length === 1) return bags[0];
+    if (bags.length > 1) {
+      send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
+      return null;
+    }
+    return defaultBag;
   }
 
   async function route(req, res) {
@@ -888,32 +1015,58 @@ export function createPeerServer({
     if (!opened.ok) return send(res, opened.status, { ok: false, error: opened.error });
 
     switch (url.pathname) {
-      case "/v1/wg/join":
-        return wgJoin(res, auth, opened.body);
-      case "/v1/wg/heartbeat":
-        return wgHeartbeat(res, auth, opened.body);
-      case "/v1/wg/leave":
-        return wgLeave(res, auth, opened.body);
-      case "/v1/wg/tasks":
-        return wgTasks(res, auth, opened.body);
-      case "/v1/wg/report":
-        return wgReport(res, auth, opened.body);
-      case "/v1/wg/task":
-        return wgTask(res, auth, opened.body);
-      case "/v1/wg/resource":
-        return wgResource(res, auth, opened.body);
-      case "/v1/wg/resource-request":
-        return wgResourceRequest(req, res, auth, opened.body);
-      case "/v1/wg/resource-revoke":
-        return wgResourceRevoke(res, auth, opened.body);
-      case "/v1/wg/stage":
-        return wgStage(req, res, auth, opened.body);
-      case "/v1/wg/disband":
-        return wgDisband(res, auth, opened.body);
-      case "/v1/wg/handover":
-        return wgHandover(res, auth, opened.body);
-      case "/v1/wg/state":
-        return wgState(res, auth, Object.fromEntries(url.searchParams));
+      case "/v1/wg/join": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgJoin(res, auth, opened.body, g);
+      }
+      case "/v1/wg/heartbeat": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgHeartbeat(res, auth, opened.body, g);
+      }
+      case "/v1/wg/leave": {
+        const g = bagForLeave(res, auth, opened.body);
+        return g === null ? undefined : wgLeave(res, auth, opened.body, g);
+      }
+      case "/v1/wg/tasks": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgTasks(res, auth, opened.body, g);
+      }
+      case "/v1/wg/report": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgReport(res, auth, opened.body, g);
+      }
+      case "/v1/wg/task": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgTask(res, auth, opened.body, g);
+      }
+      case "/v1/wg/resource": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgResource(res, auth, opened.body, g);
+      }
+      case "/v1/wg/resource-request": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgResourceRequest(req, res, auth, opened.body, g);
+      }
+      case "/v1/wg/resource-revoke": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgResourceRevoke(res, auth, opened.body, g);
+      }
+      case "/v1/wg/stage": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgStage(req, res, auth, opened.body, g);
+      }
+      case "/v1/wg/disband": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgDisband(res, auth, opened.body, g);
+      }
+      case "/v1/wg/handover": {
+        const g = bagForBody(res, auth, opened.body);
+        return g === null ? undefined : wgHandover(res, auth, opened.body, g);
+      }
+      case "/v1/wg/state": {
+        const g = bagForState(res, auth, Object.fromEntries(url.searchParams));
+        return g === null ? undefined : wgState(res, auth, Object.fromEntries(url.searchParams), g);
+      }
       default:
         return send(res, 404, { ok: false, error: "not-found" }, auth.secret);
     }
