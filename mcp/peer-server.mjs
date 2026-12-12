@@ -138,9 +138,14 @@ export function createPeerServer({
   disbandStore = null,
   // M13（PLAN §6.7 设计 6）：多组解析器 { byWorkGroupId(id) → 组 store 包 | null, all() → 包[] }，
   // 包 = { workGroupStore, taskStore, resourceStore, resourceIndex, tokenUses, stageStore,
-  // disbandStore }。peerStore / pairCodeStore 是实例级共享，照旧走顶层参数。不传时内部包成
-  // 「只有一个组」的解析器，13 个旧测试文件的「一袋子 store」签名逐字兼容。
+  // disbandStore }（M14 起包还可以带 identity）。peerStore / pairCodeStore 是实例级共享，照旧
+  // 走顶层参数。不传时内部包成「只有一个组」的解析器，13 个旧测试文件的「一袋子 store」签名
+  // 逐字兼容。
   groups = null,
+  // M14（PLAN §6.9 设计 4）：身份名册 —— 一个函数，每次请求现取（调用方可能随时多出一个身份，
+  // 不缓存），回 [{ identity, peerStore, pairCodeStore, primary }]。入站鉴权在名册每张配对表
+  // 上各试一次验签、配对在名册每个配对码存储上各兑一次；不传（旧签名）= 只有顶层这一个身份。
+  identityRoster = null,
   now = Date.now,
   requireEncryption = true,
   log = () => {},
@@ -166,6 +171,40 @@ export function createPeerServer({
     disbandStore,
   };
 
+  /**
+   * M14（PLAN §6.9 设计 4）：身份名册。identityRoster 是调用方给的函数，形状不对的项直接滤掉；
+   * 没传或滤完为空 → 顶层这一套（同一个对象引用）。旧签名下全程只有这一项，所有判定与
+   * 现在逐字一致。
+   */
+  function rosterEntries() {
+    if (typeof identityRoster === "function") {
+      const list = identityRoster();
+      if (Array.isArray(list)) {
+        const entries = list.filter(
+          (entry) =>
+            isObject(entry)
+            && isObject(entry.identity)
+            && typeof entry.identity.instanceId === "string"
+            && Boolean(entry.peerStore)
+            && Boolean(entry.pairCodeStore),
+        );
+        if (entries.length > 0) return entries;
+      }
+    }
+    return [{ identity, peerStore, pairCodeStore, primary: true }];
+  }
+
+  /** M14：组包所属的身份（包没带 identity = 顶层身份；pair 兑换没有包时回落命中项的身份）。 */
+  function bagIdentity(g, fallback = identity) {
+    return isObject(g?.identity) && typeof g.identity.instanceId === "string" ? g.identity : fallback;
+  }
+
+  /** M14：某身份的配对表 = 名册里 instanceId 相同那项的；找不到回落顶层（主身份的那份）。 */
+  function peerStoreFor(instanceId) {
+    const hit = rosterEntries().find((entry) => entry.identity.instanceId === instanceId);
+    return hit ? hit.peerStore : peerStore;
+  }
+
   /** 本机此刻的全部组包（稳定顺序，由解析器决定）。旧签名：有组就是这一个，没组就是空。 */
   function allBags() {
     if (groups) {
@@ -175,11 +214,17 @@ export function createPeerServer({
     return workGroupStore.raw() ? [defaultBag] : [];
   }
 
-  /** 按 id 找组包；旧签名下只有顶层那个组能命中，找不到回 null（路由层回 workgroup-mismatch）。 */
-  function bagById(id) {
+  /**
+   * 按 id 找组包；旧签名下只有顶层那个组能命中，找不到回 null（路由层回 workgroup-mismatch）。
+   * M14（PLAN §6.9 设计 10）：第二个参数把已验签的鉴权结果交给解析器 —— 同一个组出现在多个
+   * 身份的槽位时，解析器据 auth.identity 挑出属于那个身份的槽位，leader 发给身份 B 的任务
+   * 不会落进身份 A 的槽位。旧解析器只收一个参数，多传的被忽略，照常工作；配对路径没有
+   * 已验签身份，传 null（与旧口径相同）。
+   */
+  function bagById(id, auth = null) {
     if (groups) {
       if (typeof id !== "string" || id === "") return null;
-      const bag = typeof groups.byWorkGroupId === "function" ? groups.byWorkGroupId(id) : null;
+      const bag = typeof groups.byWorkGroupId === "function" ? groups.byWorkGroupId(id, auth) : null;
       return isObject(bag) ? bag : null;
     }
     const state = workGroupStore.raw();
@@ -196,7 +241,7 @@ export function createPeerServer({
     if (!groups) return defaultBag;
     const id = body?.workGroupId;
     if (typeof id === "string" && id !== "") {
-      const bag = bagById(id);
+      const bag = bagById(id, auth);
       if (!bag) {
         send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
         return null;
@@ -210,7 +255,14 @@ export function createPeerServer({
     return req.headers ?? {};
   }
 
-  /** Presence → clock → replay → unknown-peer → signature, in that order. */
+  /**
+   * Presence → clock → replay → unknown-peer → signature, in that order.
+   * M14（PLAN §6.9 设计 4/9）：x-peer-id 在名册里每个身份的配对表各查一次，按名册顺序逐个用
+   * 该记录的 inboundSecret 验签，第一个通过者胜出 —— 这个请求从此「是」那个身份的（组包寻址
+   * 与处理函数都跟着它走）。全部表都没有有效记录 → unknown-peer；有记录但都没通过 →
+   * bad-signature。失败的验签尝试不留任何副作用：nonce 只在成功后登记、配对表只读；
+   * canonical 串只算一次（纯函数，提前算与拿到记录后再算没有行为差异）。
+   */
   function authenticate(req, rawBody) {
     const headers = headersOf(req);
     const peerId = headers["x-peer-id"];
@@ -227,17 +279,28 @@ export function createPeerServer({
     if (!withinClockWindow(ts, now())) return { ok: false, status: 401, error: "clock-skew" };
     if (String(nonce).length < MIN_NONCE_LEN) return { ok: false, status: 401, error: "bad-signature" };
     if (nonces.has(nonce)) return { ok: false, status: 401, error: "replay" };
-    const record = peerStore.get(peerId);
-    if (!record || typeof record.inboundSecret !== "string" || record.inboundSecret === "") {
-      return { ok: false, status: 401, error: "unknown-peer" };
+    const canonicalString = canonical(req.method, req.url, ts, nonce, rawBody);
+    let anyRecord = false;
+    let verified = null;
+    for (const entry of rosterEntries()) {
+      const record = entry.peerStore.get(peerId);
+      if (!record || typeof record.inboundSecret !== "string" || record.inboundSecret === "") continue;
+      anyRecord = true;
+      if (sameSignature(sign(record.inboundSecret, canonicalString), signature)) {
+        verified = { entry, record };
+        break;
+      }
     }
-    const expected = sign(
-      record.inboundSecret,
-      canonical(req.method, req.url, ts, nonce, rawBody),
-    );
-    if (!sameSignature(expected, signature)) return { ok: false, status: 401, error: "bad-signature" };
+    if (!verified) return { ok: false, status: 401, error: anyRecord ? "bad-signature" : "unknown-peer" };
     nonces.mark(nonce);
-    return { ok: true, peerId, record, secret: record.inboundSecret };
+    return {
+      ok: true,
+      peerId,
+      record: verified.record,
+      secret: verified.record.inboundSecret,
+      identity: verified.entry.identity,
+      peerStore: verified.entry.peerStore,
+    };
   }
 
   /** v1 envelope is mandatory on the work group endpoints unless requireEncryption is off. */
@@ -291,7 +354,9 @@ export function createPeerServer({
     if (typeof code !== "string" || !PAIR_CODE_PATTERN.test(code)) {
       return send(res, 400, { ok: false, error: "bad-request" });
     }
-    if (!isValidPeerId(peerId) || peerId === identity.instanceId) {
+    // M14 防自环：peerId 等于名册里任何一个身份都拒绝（旧签名名册只有顶层一项，判定逐字不变）。
+    const roster = rosterEntries();
+    if (!isValidPeerId(peerId) || roster.some((entry) => entry.identity.instanceId === peerId)) {
       return send(res, 400, { ok: false, error: "bad-request" });
     }
     if (typeof peerName !== "string" || peerName === "" || [...peerName].length > PEER_NAME_MAX_CHARS) {
@@ -300,17 +365,31 @@ export function createPeerServer({
     if (typeof secret !== "string" || secret.length < 16 || secret.length > 512) {
       return send(res, 400, { ok: false, error: "bad-request" });
     }
+    // 限流计数始终用顶层（主身份）那份：猜码的代价不随身份个数翻倍。
     if (pairCodeStore.rateLimited()) return send(res, 429, { ok: false, error: "rate-limited" });
-    const redeemed = pairCodeStore.redeem(code);
-    if (!redeemed.ok) {
+    // M14 逐身份兑换：任何一个回 ok 即命中并停下。redeem 的失败（mismatch/used/expired/no-code）
+    // 都没有烧码副作用，逐个试是安全的；别的身份有活码但不匹配时回的是 mismatch，不能当成
+    // 最终失败就停。全部失败才记一次失败（记在顶层那份）并拒绝。
+    let hit = null;
+    let redeemed = null;
+    for (const entry of roster) {
+      const attempt = entry.pairCodeStore.redeem(code);
+      if (attempt.ok) {
+        hit = entry;
+        redeemed = attempt;
+        break;
+      }
+    }
+    if (!hit) {
       pairCodeStore.recordFailure();
       return send(res, 401, { ok: false, error: "invalid-code" });
     }
 
     // M13（PLAN §6.7 调查④）：响应回「配对码所属的组」；码没带组（旧调用方）时回落到顶层
     // 工作组 —— 旧口径逐字不变，多组时也只是把「唯一那个组」换成了「码上写的那个组」。
+    // 这一步找包不带鉴权（配对接口没有已验签身份），与旧口径相同传 null。
     const codeHasGroup = typeof redeemed.workGroupId === "string" && redeemed.workGroupId !== "";
-    const codeBag = codeHasGroup ? bagById(redeemed.workGroupId) : null;
+    const codeBag = codeHasGroup ? bagById(redeemed.workGroupId, null) : null;
     // 码上写了组、但那个组已经不在了（签码之后该组解散 / 本机退出了）→ 直接拒绝且不写配对表：
     // 一枚为已消失的组签发的码，不能把来方引到本实例此刻的另一个组。码在这一步已被 redeem
     // 烧掉（防重放），正好；码没带组的旧口径照旧回落。
@@ -318,9 +397,12 @@ export function createPeerServer({
       return send(res, 401, { ok: false, error: "invalid-code" });
     }
 
+    // M14：新对端记录写进命中身份的配对表、响应回命中身份 —— 码所属的组包带 identity 时以
+    // 它为准（同一个身份签的码、同一个身份的组），包没带身份（如顶层组包）就回落命中项。
+    const who = bagIdentity(codeBag, hit.identity);
     const inboundSecret = newSecret();
     const peerPort = Number.isFinite(body.port) ? body.port : null;
-    peerStore.upsert({
+    peerStoreFor(who.instanceId).upsert({
       peerId,
       name: peerName,
       address: remoteAddress(req),
@@ -333,8 +415,8 @@ export function createPeerServer({
     return send(res, 200, {
       ok: true,
       secret: inboundSecret,
-      instanceId: identity.instanceId,
-      name: identity.displayName ?? SERVER_NAME,
+      instanceId: who.instanceId,
+      name: who.displayName ?? SERVER_NAME,
       version,
       workGroupId: group?.workGroupId ?? null,
       projectName: group?.projectName ?? null,
@@ -342,6 +424,8 @@ export function createPeerServer({
   }
 
   function wgJoin(res, auth, body, g) {
+    // M14：本机在这次加入里以「组包所属身份」说话（包没带 identity = 顶层身份）。
+    const who = bagIdentity(g);
     const { workGroupId, projectName, leader } = body;
     if (typeof workGroupId !== "string" || workGroupId === "") {
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
@@ -363,8 +447,8 @@ export function createPeerServer({
         200,
         {
           ok: true,
-          instanceId: identity.instanceId,
-          runId: identity.runId,
+          instanceId: who.instanceId,
+          runId: who.runId,
           workGroupId: state.workGroupId,
           // M4: the grant carries the leader's resource-token key. The v1 envelope already
           // protects it, so it travels as-is rather than under a second layer.
@@ -390,8 +474,8 @@ export function createPeerServer({
       200,
       {
         ok: true,
-        instanceId: identity.instanceId,
-        runId: identity.runId,
+        instanceId: who.instanceId,
+        runId: who.runId,
         workGroupId: joined.workGroupId,
         status: "member",
         role: "member",
@@ -684,12 +768,15 @@ export function createPeerServer({
     if (typeof state.resourceKey !== "string" || state.resourceKey === "") {
       return send(res, 200, { ok: false, error: "no-resource-key" }, auth.secret);
     }
+    // M14：「资源是不是本机自己登记的」「查谁的配对表」都按组包所属身份算 —— 同一个对端
+    // 在多个身份的配对表里各有各的地址/密钥，查错表会把请求发给不可达的旧记录。
+    const who = bagIdentity(g);
     let endpoint;
-    if (entry.ownerPeerId === identity.instanceId) {
+    if (entry.ownerPeerId === who.instanceId) {
       // Leader-owned resource: no peer record exists for ourselves, so hand out our own port.
       endpoint = selfEndpoint(req);
     } else {
-      const record = peerStore.get(entry.ownerPeerId);
+      const record = peerStoreFor(who.instanceId).get(entry.ownerPeerId);
       endpoint = record ? buildEndpoint(record) : null;
     }
     if (!endpoint) return send(res, 200, { ok: false, error: "owner-unreachable" }, auth.secret);
@@ -839,7 +926,7 @@ export function createPeerServer({
   function bagForLeave(res, auth, body) {
     const id = body?.workGroupId;
     if (typeof id === "string" && id !== "") {
-      const bag = bagById(id);
+      const bag = bagById(id, auth);
       if (!bag) {
         send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
         return null;
@@ -903,8 +990,10 @@ export function createPeerServer({
       return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
     }
     // 自己是新 leader：leader 从来不是自己的成员，所以自己那一行在接管前就摘掉。
+    // M14：「自己」按组包所属身份算 —— 接管的是那个身份的槽位，成员表里挂的是它的 instanceId。
+    const who = bagIdentity(g);
     const members = { ...body.members };
-    delete members[identity.instanceId];
+    delete members[who.instanceId];
     let adopted;
     try {
       adopted = g.workGroupStore.adoptLeadership({
@@ -957,7 +1046,7 @@ export function createPeerServer({
   function bagForState(res, auth, query) {
     const id = query?.workGroupId;
     if (typeof id === "string" && id !== "") {
-      const bag = bagById(id);
+      const bag = bagById(id, auth);
       if (!bag) {
         send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
         return null;
