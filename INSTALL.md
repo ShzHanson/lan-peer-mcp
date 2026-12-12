@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.1.4-alpha`（M0–M12 P3，178 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入）。
+> 状态：`0.1.8-alpha`（M0–M12 + 运期批次两期，221 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊均已实装）。
 
 ## 0. 前置
 
@@ -20,7 +20,7 @@ node <仓库路径>\mcp\server.mjs
 
 ```
 cd <仓库路径>
-npm pack                       # 产出 lan-peer-mcp-0.1.4-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
+npm pack                       # 产出 lan-peer-mcp-0.1.8-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
 mkdir C:\tools\lan-peer-mcp
 tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
 ```
@@ -95,7 +95,7 @@ tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-component
 ## 5. 安全提示（务必知道）
 
 1. 默认监听 `0.0.0.0:7788`，**整个局域网可达**；门是「6 位一次性配对码 + per-peer 签名 + v1 信封」，**没有 TLS**。只在可信局域网用，或把 `LAN_PEER_MCP_HOST` 设成 `127.0.0.1`。
-2. 资源取件端点 `GET /v1/res/<id>` **只认 Bearer 令牌**（成员之间不互相配对），令牌 5 分钟、一次性。
+2. 资源取件端点 `GET /v1/res/<id>` **只认 Bearer 令牌**（成员之间不互相配对），令牌 5 分钟、一次性。提供方可用 `wg_revoke_resource { resourceId }` 撤回自己的资源：本地字节立即删除、目录条目带 `revoked` 标记直到原过期时点，取用如实回 `resource-revoked`（告知 leader 走签名通路，leader 离线时随下次 `wg_tasks` 补发、幂等）。
 3. 状态目录里的 `peers.json` / `wg.json` 含密钥，**不要提交、不要外传**（目录 0700、文件 0600）。
 
 ## 6. 排错
@@ -121,7 +121,7 @@ tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-component
 **ZCode**（实测 0.18+）
 
 - 挂载见 §3。坑：ZCode **不把 env 传给 MCP 子进程**——凡是想用 env 配置的功能（如唤醒）都改用状态目录里的 `wake.json`（热加载，改完几秒生效，不必重启）。
-- 唤醒：`<STATE_DIR>/wake.json`，`channel` 选 `cli`（`zcode -p`，一条任务一个会话）或 `appserver`（长驻 app-server，多任务共用一条会话接着聊）。唤醒起的新会话在 ZCode 桌面端**重启后**才出现在会话列表。
+- 唤醒：`<STATE_DIR>/wake.json`，`channel` 选 `cli`（`zcode -p`；可选顶层 `"resume": true` 开启会话续聊——首条开新会话、后续任务自动 `--resume` 接着聊，坏输出/超时/打断后自动重开，correction 重跑保留同会话；默认关）或 `appserver`（长驻 app-server，多任务共用一条会话接着聊）。唤醒起的新会话在 ZCode 桌面端**重启后**才出现在会话列表。
 - 坑：换版本必须重启 ZCode。
 
 **Claude Desktop（Cowork / Code 会话）**（实测 Desktop 6.x + claude 2.1.329）
@@ -132,7 +132,7 @@ tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-component
 
 **DSH 桌面版**
 
-- 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction（伴生桥子包再建一条 `lan-peer-mcp-dsh-bridge` → `<仓库>/dsh-bridge`），端口 7789。详见仓库 `cordis.patch.yml`。链接直连仓库 = DSH 侧代码永远与仓库同版，无需复制更新（改完代码重启 DSH 生效）。看板端口**系统随机分配**（不与 ZCode 侧面板的 7780 冲突），地址从 DSH 侧 `wg_panel` 工具或 DSH 日志的 `panel: http://…` 行获取。
+- 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction（伴生桥子包再建一条 `lan-peer-mcp-dsh-bridge` → `<仓库>/dsh-bridge`），端口 7789。详见仓库 `cordis.patch.yml`。链接直连仓库 = DSH 侧代码永远与仓库同版，无需复制更新（改完代码重启 DSH 生效）。看板端口**默认系统随机分配**（不与 ZCode 侧面板的 7780 冲突）；插件 config 可选 `panelPort`（数字 0–65535 或 `"off"`，缺省仍随机，非法值回落随机并记一行日志），地址从 DSH 侧 `wg_panel` 工具或 DSH 日志的 `panel: http://…` 行获取。
 - 唤醒：`<STATE_DIR>/wake.json`，`channel: dsh` + `dshBridge.bridgeStateFile` 指向伴生桥写的 `<bridge stateDir>/bridge.json`。可选 `dshBridge.workspace`（注入会话的工作区；缺省 = DSH 默认工作区，指定了但路径不存在 → 复命报 `bridge-error`）与 `dshBridge.permission`（会话权限档位；缺省 = `danger-full-access` 完全权限，另一档是 `workspace-write`）。
 
 **任务派发与模型**

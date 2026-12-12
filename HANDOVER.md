@@ -188,7 +188,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.7-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次两波收官 + SERVER_VERSION 单源化：attemptSeq 双缺陷修复、面板 V2 写操作、阶段补收多值、令牌烧录持久化）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，面板 V2 写面已上线真机确认；wg_status 版本串在 2026-12-12 重启后仍显示 0.1.3——那是修复前的旧常量，盘上已是 0.1.7-alpha 且版本串已单源化，下次重启显示即真），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，junction 直连仓库同版）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.8-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次第一期两波 + SERVER_VERSION 单源化 + 第二期三项：cli 续聊、资源撤销、路由限额/panelPort）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，面板 V2 写面已上线真机确认；盘上 0.1.8-alpha 待下次 ZCode 重启生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，junction 直连仓库同版）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 
 ### 运期批次（2026-12-12 凌晨开工，用户离开、授权「暂由你自行安排」）
 
@@ -226,10 +226,17 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 不做重申：#4（上期裁决维持）、#7/8/9/10/12（设计行为与环境边界，维持记录）、generic 通道续聊（无会话概念）。
 
 完成判定：全量绿 → 0.1.8-alpha → 提交推送 → 部署 `C:\tools`（内容级验证）→ 本节补结果。
+
+#### 第二期结果（2026-12-12，三项全交付，221 条 / 220 pass / 1 skipped 全绿，主 agent 复跑确认）
+
+- **cli 通道会话续聊**（+9 用例，test/wake-resume.test.mjs）：`wake.json` 顶层可选 `"resume": true`（默认关；wake.json 本就是扁平结构，落顶层布尔、仅 cli 通道读，与 PLAN 定稿语义一致）。旗标名钉死本机 zcode 0.18.4 的 `--help`/`-p --help` 原文 `--resume <sessionId>`（只查 help 零 token）。存留/丢弃判定：仅成功收尾存 `parseWakeSessionId`（与 parseWakeResponse 同手法、取最后一个 `"sessionId"`）；spawn 失败/打断 kill/坏输出/超时一律丢弃，`killed` 护栏挡迟到的 close 复活会话；correction 重跑属成功路径延续保留同会话（wakeTick 收手旧回合则丢弃重开）。`stats().hasSession` 如实反映。
+- **#3 资源撤销路径**（+9 用例，test/resource-revoke.test.mjs；唯一功能缺口补上）：新工具 `wg_revoke_resource { resourceId }`（仅 owner，`not-owner`/`resource-not-found` 拒绝面）→ 本地字节立删 + 台账 `revoked/revokedAt`（到原过期时点照常惰性清理）→ 告知 leader 走既有签名 announce 同款（新端点 `POST /v1/wg/resource-revoke`），**离线排队随 `wg_tasks` 补发、leader 保留首个 revokedAt 幂等**；此后取用如实回新错误码 **`resource-revoked`**（区别于 not-found）；`wg_catalog` 带 revoked 审计字段。两处裁决（主 agent 批）：无组撤本地账上资源允许（删字节是撤销本体，镜像 register 无组分支）；本地无账的 id 先问 leader 区分码、不可达回 `peer-unreachable` 不猜。tools/list 22→23（三处钦定名单同步）。
+- **#5 按路由 body 上限 + #6 残余 panelPort**（+6 用例）：`ROUTE_BODY_LIMITS = {"/v1/pair": 8KiB}` 表驱动、其余默认 256 KiB 不变（实测超限在客户端是连接级 ECONNRESET——413 到不了客户端，测试钉真实口径而非臆造断言，server 端 413 映射逐字未动）；`lib/dsh-plugin.mjs` config 可选 `panelPort`（0–65535/"off"，缺省 0 随机不变；非法值回落 0 + 一行日志、插件照常启动；boolean 显式判非法防 `Number(true)=1`）。
+- **已知未做清账**：#3、#5、#6 残余全部销项（见「已知未做」更新后的划线记录）；活跃未做只剩 #4（裁决不做）与设计/环境说明项（#7/8/9/10/12）。版本 **0.1.8-alpha**。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 197 条 / 196 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 221 条 / 220 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -238,7 +245,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **197 条（196 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **221 条（220 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
@@ -259,10 +266,10 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 1. ~~阶段补收只补最近一次已关闭阶段~~ → **已修（0.1.6-alpha）**：`wg.json.closedStages` 有界数组（最近 8 个，满淘汰最老、同 index 原地替换）；心跳补收回发 `index > sinceStage` 的每一条（回包加 `stages` 数组，旧字段 `stage` 保留最新一条，旧客户端逐字节兼容）；旧单值 wg.json 读入无损迁移。
 2. ~~一次性令牌集合在内存~~ → **已修（0.1.6-alpha）**：烧录记录持久化 `<stateDir>/burned-tokens.json`（0600，只存 sha256 哈希+到期，原子写、惰性清理过期条目），重启后同码重兑仍被拒；`issue()` 重铸避开盘上已烧码（防「出生即已烧」死码）。
-3. **资源无撤销路径**：以提供方 404 为准。
+3. ~~资源无撤销路径~~ → **已修（0.1.8-alpha）**：`wg_revoke_resource`（仅 owner）+ `revoked` 审计标记 + 新错误码 `resource-revoked`；离线告知排队补发、幂等。
 4. **移交后旧 leader 的 `tasks.json` 不主动清空**，靠既有 sync 从新 leader 合并。
-5. **`MAX_BODY_BYTES` 是全局 256 KiB**，对 `/v1/pair` 同样生效；要按路由分开需单独设计。
-6. ~~M7 面板未开工~~ → **V1 只读看板（0.1.0-alpha）+ V2 写操作（0.1.5-alpha）均已实现**：`lib/panel.mjs`，127.0.0.1 + `LAN_PEER_MCP_PANEL_PORT`（默认 7780/off）+ token/Origin 双门；`/state` 复用 wg_status 构建（路径免洗、按角色裁剪）；UI 单文件 3s 轮询。V2：leader 角色挂 `POST /approve|/spawn|/interrupt|/disband`（与 MCP 工具面同入口，解散需 `confirm`=组名；见「运期批次第一波结果」）。DSH 插件面的 panelPort 配置项未做（默认随机分配已生效）。
+5. ~~`MAX_BODY_BYTES` 是全局 256 KiB~~ → **已修（0.1.8-alpha）**：`ROUTE_BODY_LIMITS` 表驱动，`/v1/pair` 收紧 8 KiB，其余维持默认 256 KiB。
+6. ~~M7 面板未开工~~ → **V1 只读看板（0.1.0-alpha）+ V2 写操作（0.1.5-alpha）均已实现**：`lib/panel.mjs`，127.0.0.1 + `LAN_PEER_MCP_PANEL_PORT`（默认 7780/off）+ token/Origin 双门；`/state` 复用 wg_status 构建（路径免洗、按角色裁剪）；UI 单文件 3s 轮询。V2：leader 角色挂 `POST /approve|/spawn|/interrupt|/disband`（与 MCP 工具面同入口，解散需 `confirm`=组名；见「运期批次第一波结果」）。DSH 插件面 panelPort 配置项也已做（0.1.8-alpha，缺省随机分配不变）。
 7. **M8 唤醒只在成员客户端自带无头 CLI 时可用**：ZCode（`zcode 0.18.0`）与 Claude（`claude` 2.1.329，M11）已验证；没有 CLI 的客户端仍只能「排队 + 通知」。唤醒会话的可见性：ZCode 桌面端**重启后**才可见；Claude Desktop 里 `-p` 会话不可见，**`--bg` 会话在 `claude stop` 后由 Desktop 自动弹「Import session」，导入即进列表**（claude 通道已实现，0.0.13 起）。
 8. **M8 一次唤醒 = 一次模型调用**（实测 ≈24k input tokens）：默认关闭，只在成员侧显式配了 `LAN_PEER_MCP_WAKE_*` 才生效。
 9. **M9 的 appserver 通道要求 provider 在 `provider_config.json` 里 `enabled:true`**：本机那个文件里 `deepseek` 是关的，所以 e2e 用临时副本；要在真实客户端启用得自己改这份账号配置（脚本绝不替你改）。
