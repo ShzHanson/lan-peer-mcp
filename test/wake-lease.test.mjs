@@ -825,3 +825,125 @@ test("⑨ 登记表接线：multiGroup = 在组运行时数 > 1 —— 两组时
     }
   }
 });
+
+test("⑩ 续期认主：首读之后、续期之前被接管 → 这一拍让路（返回 null、不唤醒、租约仍是接管者的）", async () => {
+  const dir = tempDir("renew-stolen");
+  seedMemberDir(dir);
+  const clock = 4_000_000;
+  const pidA = 41011;
+  const pidB = 41012;
+  const bothAlive = (pid) => pid === pidA || pid === pidB;
+  // A 的租约已在盘上且时间戳恰好到 renew 线：首读认定「自己的，要续期」。
+  writeLeaseRaw(dir, { pid: pidA, at: clock - 5000 });
+  const logs = [];
+  const rec = spawnRecorder();
+  const rt = runtimeAt(dir, {
+    wakeSpawn: rec.spawnStub,
+    leasePid: pidA,
+    leaseAlive: bothAlive,
+    leaseRenewMs: 5000,
+    log: (line) => logs.push(String(line)),
+    // 注入的 now 是整个运行时的时钟（wake.json 热加载的节流检查、wg.json 读路径都共用它），
+    // 所以不能用「第几次调用」定位续期拍 —— 用调用栈认准 holdWakeLease 里算 stamp 的那一次：
+    // 它就在「首读之后、认主再读之前」，正是真实竞态里 B 接管落盘的窗口。B 写的是过期时间戳：
+    // 这不是普通让路能解释的形状 —— 若 hook 失灵（栈判定漂移），A 会把这份过期租约接管过来
+    // 并唤醒（rec.calls=1，断言即失败）；只有真正进了续期认主分支才会在这一拍让路。
+    now: () => {
+      if (new Error().stack.includes("holdWakeLease")) {
+        writeLeaseRaw(dir, { pid: pidB, at: clock - 60000 });
+      }
+      return clock;
+    },
+  });
+  try {
+    const outcome = await rt.waking.tick();
+    assert.equal(outcome, null, "认主失败：这一拍让路，与「没有活干」同形");
+    assert.equal(rec.calls.length, 0, "让路的运行时不起子进程（否则两个进程各唤醒一次）");
+    assert.deepEqual(readLease(dir), { pid: pidB, at: clock - 60000 }, "A 的续期没有盖掉 B 刚写的租约");
+    assert.equal(
+      logs.some((line) => line.includes("another process holds the wake lease")),
+      true,
+      "让路要记一行日志",
+    );
+  } finally {
+    rt.waking.stop();
+    assert.deepEqual(readLease(dir), { pid: pidB, at: clock - 60000 }, "别人的租约不被自己的 stop 删");
+    removeDir(dir);
+  }
+});
+
+test("⑪ 正常续期：自己的过期租约 → 认主通过后刷新 at、仍返回 true、照常唤醒", async () => {
+  const dir = tempDir("renew-own");
+  seedMemberDir(dir);
+  const clock = 3_000_000;
+  // 盘上已是自己的租约、时间戳恰好到 renew 线：走续期（首写路径 ③ 已钉，这里钉续期本身）。
+  writeLeaseRaw(dir, { pid: 7101, at: clock - 5000 });
+  const rec = spawnRecorder();
+  const rt = runtimeAt(dir, {
+    wakeSpawn: rec.spawnStub,
+    leasePid: 7101,
+    leaseAlive: () => true,
+    leaseRenewMs: 5000,
+    now: () => clock,
+  });
+  try {
+    const outcome = await rt.waking.tick();
+    assert.equal(outcome.ok, true, "认主通过：续期不放行才怪");
+    assert.equal(rec.calls.length, 1, "照常唤醒");
+    assert.deepEqual(readLease(dir), { pid: 7101, at: clock }, "at 刷新为本拍时钟");
+  } finally {
+    rt.waking.stop();
+    assert.equal(readLease(dir), null, "自己的租约随 stop 删除");
+    removeDir(dir);
+  }
+});
+
+test("⑫ 租约文件损坏（非 JSON）→ 按无租约接管：重写成自己的 { pid, at } 并照常唤醒，不抛错", async () => {
+  const dir = tempDir("corrupt-takeover");
+  seedMemberDir(dir);
+  fs.writeFileSync(leasePathOf(dir), "这是一段{{不是 JSON 的垃圾", "utf8");
+  const rec = spawnRecorder();
+  const rt = runtimeAt(dir, { wakeSpawn: rec.spawnStub, leasePid: 7201, leaseAlive: () => true });
+  try {
+    const outcome = await rt.waking.tick();
+    assert.equal(outcome.ok, true, "损坏 ≠ 全体放行：接管者照常干活");
+    assert.equal(rec.calls.length, 1);
+    const lease = readLease(dir);
+    assert.equal(lease?.pid, 7201, "损坏的租约被重写成接管者的");
+    assert.equal(Number.isFinite(lease?.at), true);
+  } finally {
+    rt.waking.stop();
+    removeDir(dir);
+  }
+});
+
+test("⑬ 两个运行时面对同一损坏文件：先 tick 的接管并唤醒，后 tick 的让路（只唤醒一次）", async () => {
+  const dir = tempDir("corrupt-race");
+  seedMemberDir(dir);
+  fs.writeFileSync(leasePathOf(dir), "{{{ 不是 JSON", "utf8");
+  const pidA = 41021;
+  const pidB = 41022;
+  const bothAlive = (pid) => pid === pidA || pid === pidB;
+  const recA = spawnRecorder({ hangFirst: true }); // A 的子进程挂着：任务在 B tick 时仍欠复命
+  const recB = spawnRecorder();
+  const a = runtimeAt(dir, { wakeSpawn: recA.spawnStub, leasePid: pidA, leaseAlive: bothAlive });
+  const b = runtimeAt(dir, { wakeSpawn: recB.spawnStub, leasePid: pidB, leaseAlive: bothAlive });
+  try {
+    const first = a.waking.tick();
+    assert.equal(recA.calls.length, 1, "先 tick 的面对损坏文件按无租约接管并唤醒");
+    assert.equal(readLease(dir)?.pid, pidA, "租约换成先到者的 pid");
+
+    const second = await b.waking.tick();
+    assert.equal(second, null, "后 tick 的被 A 的新租约挡住");
+    assert.equal(recB.calls.length, 0, "损坏只造成一次唤醒，不是两次放行");
+
+    recA.calls[0].child.stdout.emit("data", JSON.stringify({ sessionId: "s", response: "答#1" }));
+    recA.calls[0].child.emit("close", 0);
+    const outcome = await first;
+    assert.equal(outcome.ok, true);
+  } finally {
+    b.waking.stop();
+    a.waking.stop();
+    removeDir(dir);
+  }
+});
