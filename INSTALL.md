@@ -133,7 +133,7 @@ tar xzf lan-peer-mcp-0.0.12-alpha.tgz -C C:\tools\lan-peer-mcp --strip-component
 **DSH 桌面版**
 
 - 走插件面：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`，`node_modules/lan-peer-mcp` 建 junction（伴生桥子包再建一条 `lan-peer-mcp-dsh-bridge` → `<仓库>/dsh-bridge`），端口 7789。详见仓库 `cordis.patch.yml`。链接直连仓库 = DSH 侧代码永远与仓库同版，无需复制更新（改完代码重启 DSH 生效）。看板端口**默认系统随机分配**（不与 ZCode 侧面板的 7780 冲突）；插件 config 可选 `panelPort`（数字 0–65535 或 `"off"`，缺省仍随机，非法值回落随机并记一行日志），地址从 DSH 侧 `wg_panel` 工具或 DSH 日志的 `panel: http://…` 行获取。
-- 唤醒：`<STATE_DIR>/wake.json`，`channel: dsh` + `dshBridge.bridgeStateFile` 指向伴生桥写的 `<bridge stateDir>/bridge.json`。可选 `dshBridge.workspace`（注入会话的工作区；缺省 = DSH 默认工作区，指定了但路径不存在 → 复命报 `bridge-error`）与 `dshBridge.permission`（会话权限档位；缺省 = `danger-full-access` 完全权限，另一档是 `workspace-write`）。
+- 唤醒：`<STATE_DIR>/wake.json`，`channel: dsh` + `dshBridge.bridgeStateFile` 指向伴生桥写的 `<bridge stateDir>/bridge.json`。可选 `dshBridge.workspace`（注入会话的工作区；缺省 = DSH 默认工作区，指定了但路径不存在 → 复命报 `bridge-error`）与 `dshBridge.permission`（会话权限档位；缺省 = `danger-full-access` 完全权限，另一档是 `workspace-write`）。**跨重启续聊**：会话台账 `<STATE_DIR>/dsh-session-ledger.json` 按（工作区，权限档）组合记住注入会话——**DSH 重启后第一条任务自动接上重启前那条会话继续聊**；换工作区/权限会自动开新会话，换回原组合自动续回旧会话；手里的会话真被删了会自愈（清账 + 就地重建一次）。
 
 **任务派发与模型**
 

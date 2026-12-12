@@ -176,9 +176,11 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **单会话连续聊真机实测（2026-12-12 06:42Z，用户提问触发）**：三棒任务 20 秒内连发 → 三条 user turn 落在**同一条会话**（`session-816da7c4`，rpcId `…738588/…758648/…763318` 逐一对应三棒派发时刻），会话目录零新增；第二棒模型回复原话「上一棒（第一棒）我按要求只回复了…这一棒我记得」——**跨唤醒记忆成立**。两个附带实证：①**宿主默认工作区实测 = `C:/Users/user/.dsh/profiles/desktop`**（不是 `D:/DS-Harness`——那是老插件时代证据目录；P3 的 wake.json 不带 workspace 时新建会话落这里）；②**DSH 重启清零续聊态**——三棒前 2 分钟 DSH 重启过（bridge.json 重写、端口 13066→1915），第一棒因此开新会话而非接 04:45 冒烟的旧会话（旧会话仍留在列表，属设计：会话归 DSH 应用管，runner 不跨重启记忆）。排查技巧：会话正文有裸 UTF-8 也有转义存储，按指令原文 grep 不中时先查 mtime 窗口（`find -newermt`）定位会话目录再解包。
 - **指定工作区真机实测（2026-12-12 07:25Z，用户指定 D:/DS-Harness）**：先发一条探针（临时把 bridgeStateFile 指向不存在路径）→ 诚实复命 `bridge-unavailable` 并按设计丢弃续聊态（这是「换工作区想让新会话生效」的标准复位途径——续聊优先于 workspace，续聊态在手时改 workspace 不会搬家）→ 恢复真实桥文件后两棒连发：第一棒在 `--D-DS-Harness--/session-ae166025` **新建会话**（目录数 439→440），记录含指令、`danger-full-access`、rpcId `…0347514`；第二棒**同会话续聊**（仍 440，rpcId `…0361051`），模型亲口复述「当前工作目录：`D:\DS-Harness`」。测后 wake.json 已恢复默认（无 workspace 键）。
 
-### 运期批次第三期（2026-12-12 立项，进行中）
+### 运期批次第三期（2026-12-12 立项，代码收官待真机验收）
 
-用户立项：「重启了 DSH 也能够继续聊」，并出示老插件开发 agent 的说明——老插件 `lan-peers/lib/session-ledger.mjs`（P2a）正是干这件事的：组合键会话台账落盘、0600 原子写 + 写后回读校验、坏文件回空绝不抛。**用户准许参考、老插件仓库只读不改**（铁律重申）。据此 PLAN §6.1 定稿升级为 v2：单键持久化 → **组合键台账**（(workspace, permission) 二元键——换工作区自动新建、换回来续回旧会话，探针复位退役）；`bridge-unavailable` 不清台账（会话在 DSH 盘上活着，这正是跨重启依据）；会话真被删（续聊 bridge-error）→ 清该组合 + 就地重建一次。实现为注入缝（find/record/clear），不配 = 现状逐字不变。完成后 0.1.9-alpha。**待做真机验收**：①重启 DSH 后下一棒接上重启前会话；②换工作区→新建、换回→续旧（无需任何复位手段）。
+用户立项：「重启了 DSH 也能够继续聊」，并出示老插件开发 agent 的说明——老插件 `lan-peers/lib/session-ledger.mjs`（P2a）正是干这件事的：组合键会话台账落盘、0600 原子写 + 写后回读校验、坏文件回空绝不抛。**用户准许参考、老插件仓库只读不改**（铁律重申）。据此 PLAN §6.1 定稿升级为 v2：单键持久化 → **组合键台账**（(workspace, permission) 二元键——换工作区自动新建、换回来续回旧会话，探针复位退役）；`bridge-unavailable` 不清台账（会话在 DSH 盘上活着，这正是跨重启依据）；会话真被删（续聊 bridge-error）→ 清该组合 + 就地重建一次。实现为注入缝（find/record/clear），不配 = 现状逐字不变。
+
+**实现结果（0.1.9-alpha，子代理交付、主 agent 验收）**：`lib/wake-runner.mjs` 缝 `dshSessionLedger`（三法齐备才认，吞异常 + log，不配 = 旧语义逐字不变）；`lib/wg-runtime.mjs` 新增 `createDshSessionLedger`（`<stateDir>/dsh-session-ledger.json`，0600 原子写 + 写后回读校验 + 坏文件视同空 + 上限 50 淘汰最旧 + 组合键 `path.resolve`+`toLowerCase`，workspace 原始路径永不进日志/响应）。+13 用例（含杀手级：换工作区新建→换回续旧；模拟重启：全新 runner 从真实台账文件续上；bridge-unavailable 台账不清；重建失败终局；钩子抛错吞掉）。全量 **234 条 / 233 pass / 1 skipped** 全绿（主 agent 复跑）。**待做真机验收**：①重启 DSH → 派一棒（建新会话+落台账）→ **再重启一次 DSH** → 再派一棒应接上同一条会话；②换工作区→新建、换回→续旧（无需任何复位手段）。
 - **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
@@ -242,7 +244,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 221 条 / 220 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 234 条 / 233 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -251,7 +253,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **221 条（220 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **234 条（233 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
