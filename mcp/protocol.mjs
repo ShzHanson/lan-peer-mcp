@@ -126,7 +126,10 @@ export function buildInitializeResult(protocolVersion) {
  * may revoke (not-owner), and a revoked id answers resource-revoked — "was there, taken back" —
  * distinct from resource-not-found. Caller mistakes on this plane stay -32602 (see callerFault).
  * M13 (PLAN §6.7 多组) opens two: a wg_use selector can name no group of this instance
- * (unknown-group) or name several (ambiguous-group).
+ * (unknown-group) or name several (ambiguous-group). 运期第四批 X 波 opens one: wg_create /
+ * wg_join claim an empty slot through <slotDir>/slot-claim.json — when every empty slot is
+ * claimed by a live session and no new slot could be claimed either, the answer is slot-busy
+ * instead of two sessions silently writing into the same slot.
  */
 export const TOOL_ERROR_CODES = Object.freeze([
   "peer-unreachable",
@@ -143,6 +146,7 @@ export const TOOL_ERROR_CODES = Object.freeze([
   "resource-revoked",
   "unknown-group",
   "ambiguous-group",
+  "slot-busy",
 ]);
 
 const PEER_ID_SCHEMA = Object.freeze({
@@ -1530,12 +1534,20 @@ function fallbackGroupsListing(ctx) {
 function toolGroups(_input, ctx) {
   requireRuntime(ctx);
   if (!ctx.groups) return textResult({ ok: true, ...fallbackGroupsListing(ctx) });
-  return textResult({
+  const body = {
     ok: true,
     current: ctx.groups.current ?? null,
     multi: ctx.groups.multi === true,
     groups: ctx.groups.list(),
-  });
+  };
+  // 运期第四批 X 波：丢组提示 —— lost 是本调用域最近丢的组，lastDisbanded 是实例级最近一次
+  // 解散记录（含该槽位现在是否为空）。按契约是否在场追加：组合层（lib/instance.mjs）的视图
+  // 恒带这两处；直连本模块的手造 context（无登记表的桩）没有它们，保持四键形状。
+  if (typeof ctx.groups.lost !== "undefined" || typeof ctx.groups.lastDisbanded === "function") {
+    body.lost = typeof ctx.groups.lost !== "undefined" ? ctx.groups.lost ?? null : null;
+    body.lastDisbanded = typeof ctx.groups.lastDisbanded === "function" ? ctx.groups.lastDisbanded() ?? null : null;
+  }
+  return textResult(body);
 }
 
 /**
@@ -1550,6 +1562,22 @@ function fallbackUseMatches(view, selector) {
     if (selector.length >= GROUP_SELECTOR_MIN_PREFIX && view.workGroupId.startsWith(selector)) return true;
   }
   return typeof view.projectName === "string" && view.projectName === selector;
+}
+
+/**
+ * wg_use 的 unknown-group 报文：wg_use 的 group 是「要切的目标」，不经过 routeTool 的选择器
+ * 解析，所以丢组提示在这里自己拼 —— 后缀口径与 routeTool 的 unknownGroupMessage 一致（解散/
+ * 退出的时刻），错误码不变。前缀保持 wg_use 的原句（单引号，与 routeTool 的双引号句各自现状）；
+ * 视图没有 lostMatch（旧形状的手造 context）或没命中丢失记录时报文逐字保持原句。
+ */
+function unknownUseGroupMessage(ctx, selector) {
+  const base = `no work group of this instance matches '${selector}'`;
+  if (typeof ctx.groups?.lostMatch !== "function") return base;
+  const lost = ctx.groups.lostMatch(selector);
+  if (!lost) return base;
+  return lost.reason === "disbanded"
+    ? `${base}: that group was disbanded at ${lost.at}`
+    : `${base}: this machine left that group at ${lost.at}`;
 }
 
 function toolUse(input, ctx) {
@@ -1571,7 +1599,7 @@ function toolUse(input, ctx) {
     const message =
       code === "ambiguous-group"
         ? `more than one work group of this instance matches '${selector}'; pass the full workGroupId`
-        : `no work group of this instance matches '${selector}'`;
+        : unknownUseGroupMessage(ctx, selector);
     return errorResult(code, message);
   }
   return textResult({ ok: true, current: out.workGroupId, workGroup: ctx.groups.view(out.workGroupId) });
