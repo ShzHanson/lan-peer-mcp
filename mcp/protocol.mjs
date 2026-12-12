@@ -1,13 +1,16 @@
 // Pure MCP protocol logic: framing, envelopes, initialize result, tool table, dispatch.
-// No IO here — mcp/server.mjs owns stdin/stdout, lib/identity.mjs owns the state dir,
-// lib/chat-store.mjs owns the local jsonl log, lib/workgroup.mjs owns wg.json,
-// lib/task-store.mjs owns tasks.json. Network tools return a Promise; callTool stays sync
-// for the rest so a client without a transport can still use wg_status / wg_chat.
+// No IO here beyond the one module-load read below — mcp/server.mjs owns stdin/stdout,
+// lib/identity.mjs owns the state dir, lib/chat-store.mjs owns the local jsonl log,
+// lib/workgroup.mjs owns wg.json, lib/task-store.mjs owns tasks.json. Network tools return a
+// Promise; callTool stays sync for the rest so a client without a transport can still use
+// wg_status / wg_chat.
 //
 // Outward failures carry a stable code in the tool payload — { ok:false, code, message } with
 // isError:true — instead of a bare -32603. The vocabulary is frozen:
 // peer-unreachable | peer-refused | not-paired | invalid-code | transport-unavailable.
 // Anything that is the caller's own mistake stays -32602 (the JSON-RPC error face).
+
+import fs from "node:fs";
 
 import { CHAT_MAX_TEXT_CHARS, ChatStoreError } from "../lib/chat-store.mjs";
 import { newSecret } from "../lib/peer-auth.mjs";
@@ -25,7 +28,26 @@ import { PROJECT_NAME_MAX_CHARS, STAGE_NAME_MAX_CHARS, WorkGroupError, memberSta
 import { buildEndpoint } from "../lib/wg-client.mjs";
 
 export const SERVER_NAME = "lan-peer-mcp";
-export const SERVER_VERSION = "0.1.3-alpha";
+
+/**
+ * SERVER_VERSION 的单一来源是 package.json：历次升版只动 package.json，这里的字面量跟不上，
+ * wg_status / initialize 就一直报旧版本串（真机上盘上 0.1.6、运行进程报 0.1.3 造成过误判）。
+ * 模块加载时读一次，零依赖、不用 JSON import attributes（兼容性最稳）；取不到时回退字面量
+ * "unknown" 并向 stderr 记一行（口径同 mcp/server.mjs 的 log，绝不进 stdout 的 JSON-RPC 流），
+ * 绝不抛错阻断启动。
+ */
+function readPackageVersion() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    if (typeof parsed?.version === "string" && parsed.version !== "") return parsed.version;
+  } catch {
+    /* fall through to the fallback below */
+  }
+  process.stderr.write('[lan-peer-mcp] server version: package.json unreadable, reporting "unknown"\n');
+  return "unknown";
+}
+
+export const SERVER_VERSION = readPackageVersion();
 export const DEFAULT_PROTOCOL_VERSION = "2025-11-25";
 
 export const ERROR_CODES = Object.freeze({

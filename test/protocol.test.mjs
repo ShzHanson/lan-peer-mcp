@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 
 import {
   DEFAULT_PROTOCOL_VERSION,
@@ -80,6 +81,12 @@ test("buildInitializeResult echoes the requested version, else defaults", () => 
   assert.equal(buildInitializeResult(undefined).protocolVersion, DEFAULT_PROTOCOL_VERSION);
   assert.equal(buildInitializeResult("").protocolVersion, DEFAULT_PROTOCOL_VERSION);
   assert.equal(buildInitializeResult(42).protocolVersion, DEFAULT_PROTOCOL_VERSION);
+});
+
+test("SERVER_VERSION 单源：与 package.json 的 version 相等（升版只动 package.json）", () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  assert.equal(SERVER_VERSION, pkg.version, "版本号单一来源：SERVER_VERSION 必须等于 package.json 的 version");
+  assert.notEqual(SERVER_VERSION, "unknown", "本仓库内 package.json 永远可读，不允许落到 unknown 回退");
 });
 
 // 工具表在 M6 扩到二十个（M5 的十七条 + wg_leave / wg_disband / wg_transfer_leader），M11 又加了

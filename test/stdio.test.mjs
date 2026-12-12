@@ -11,6 +11,8 @@ import { STATE_DIR_ENV } from "../lib/identity.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER = path.join(ROOT, "mcp", "server.mjs");
+// SERVER_VERSION 的单一来源是 package.json：钉单源关系而非旧字面量（升版只动 package.json）。
+const PACKAGE_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
 
 function tempStateDir(label) {
   return path.join(os.tmpdir(), `lan-peer-mcp-stdio-${label}-${randomUUID()}`);
@@ -114,7 +116,7 @@ test("stdio handshake: initialize / initialized / tools/list / tools/call wg_sta
     assert.equal(init.result.protocolVersion, "2025-11-25");
     assert.deepEqual(init.result.capabilities, { tools: {} });
     assert.equal(init.result.serverInfo.name, "lan-peer-mcp");
-    assert.equal(init.result.serverInfo.version, "0.1.3-alpha");
+    assert.equal(init.result.serverInfo.version, PACKAGE_VERSION);
 
     assert.deepEqual(
       listed.result.tools.map((tool) => tool.name),
@@ -237,7 +239,7 @@ test("M1 stdio: two runs share instanceId, differ by runId, and wg_status carrie
     assert.ok(statusA.identity.displayName.length > 0);
     assert.deepEqual(statusA.server, {
       name: "lan-peer-mcp",
-      version: "0.1.3-alpha",
+      version: PACKAGE_VERSION,
       protocolVersion: "2025-11-25",
     });
     assert.deepEqual(statusA.stateDir, { exists: true });
