@@ -133,11 +133,12 @@ export function createPeerServer({
   resourceIndex = null,
   tokenUses = null,
   stageStore = null,
-  // M6: the member half of a disband (one record per group this machine lost).
+  // M6: the member half of a disband (one record per group this machine lost). M13 R2：顶层这份
+  // 是实例级的 disbanded.json 本身（= 不带槽位键的旧口径）；组包里带的是该槽位的包装。
   disbandStore = null,
   // M13（PLAN §6.7 设计 6）：多组解析器 { byWorkGroupId(id) → 组 store 包 | null, all() → 包[] }，
-  // 包 = { workGroupStore, taskStore, resourceStore, resourceIndex, tokenUses, stageStore }。
-  // peerStore / pairCodeStore / disbandStore 是实例级，照旧走顶层参数。不传时内部包成
+  // 包 = { workGroupStore, taskStore, resourceStore, resourceIndex, tokenUses, stageStore,
+  // disbandStore }。peerStore / pairCodeStore 是实例级共享，照旧走顶层参数。不传时内部包成
   // 「只有一个组」的解析器，13 个旧测试文件的「一袋子 store」签名逐字兼容。
   groups = null,
   now = Date.now,
@@ -154,7 +155,16 @@ export function createPeerServer({
   const uses = tokenUses ?? createTokenUseStore({ now });
 
   // M13：顶层 store 包成默认组包（旧签名 = 唯一的组；多组时它通常就是 primary 槽位）。
-  const defaultBag = { workGroupStore, taskStore, resourceStore, resourceIndex, tokenUses: uses, stageStore };
+  // R2：disbandStore 也在包里 —— 旧签名下就是顶层那份本身，成员侧解散的行为逐字不变。
+  const defaultBag = {
+    workGroupStore,
+    taskStore,
+    resourceStore,
+    resourceIndex,
+    tokenUses: uses,
+    stageStore,
+    disbandStore,
+  };
 
   /** 本机此刻的全部组包（稳定顺序，由解析器决定）。旧签名：有组就是这一个，没组就是空。 */
   function allBags() {
@@ -847,11 +857,13 @@ export function createPeerServer({
     if (state.workGroupId !== body.workGroupId) {
       return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
     }
-    if (!disbandStore) return send(res, 200, { ok: false, error: "no-disband-store" }, auth.secret);
+    // R2：记录走该槽位的那份包装（写盘盖上槽位键）；旧签名的组包里就是顶层这份，逐字不变。
+    const disbands = g.disbandStore ?? disbandStore;
+    if (!disbands) return send(res, 200, { ok: false, error: "no-disband-store" }, auth.secret);
     const at = new Date(now()).toISOString();
     // 和 wg_leave 同样的本地动作：先留副本，再忘掉这个组；然后记一行"哪个组没了"。
     const archived = g.workGroupStore.archiveAndClear();
-    disbandStore.record({ workGroupId: state.workGroupId, at });
+    disbands.record({ workGroupId: state.workGroupId, at });
     return send(
       res,
       200,
