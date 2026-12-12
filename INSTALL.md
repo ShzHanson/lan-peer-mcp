@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.2.1-alpha`（M0–M13 + 运期第四批，366 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话均已实装）。
+> 状态：`0.2.1-alpha`（M0–M13 + 运期第四批，394 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话均已实装）。
 
 ## 0. 前置
 
@@ -73,6 +73,8 @@ tar xzf lan-peer-mcp-0.2.1-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 ```
 
 `--state-dir` 要给**绝对路径**（不展开 `~`）；`--port 0` 避免和第一个身份的 7788 相撞。两个身份的工具会以不同的前缀出现（按服务器名区分），对 leader 来说就是两个普通的成员。
+
+> 只是想在**同一个实例**里再要一个身份（比如在同一个组里当两个成员）的话，不用再挂一个服务器：`wg_create` / `wg_join` 带 `identity: "new"` 即可（M14，见 §6 的「多个身份」）。要**独立的传输端口/面板**才需要第二个实例。
 
 ### Claude Desktop（Cowork / Code 会话）与其它 MCP 客户端
 
@@ -146,6 +148,12 @@ tar xzf lan-peer-mcp-0.2.1-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 **面板**
 
 - 地址形如 `http://127.0.0.1:<端口>/?token=<令牌>`（端口见 §2 的 `LAN_PEER_MCP_PANEL_PORT`）。实例同时在多个组里时，页头出现组切换按钮，也可以直接用 `&group=<组>` 打开某个组；批准/派工/打断/解散作用于**正在看的那个组**，解散确认要输入的是那个组的名字。
+
+**多个身份（M14）**
+
+- 同一个实例里再要一个身份，不用再挂一个服务器：`wg_create` / `wg_join` 带 `identity: "new"`，实例认领一个新槽位、生成全新身份再建组/入组。在**同一个组**里当两个成员就是这么用的：leader 眼里是两个普通成员（两条队列、各自派工复命），本机两个槽位各跑各的心跳。
+- `wg_groups` 每行带 `identity`（哪个身份在跑这个组、是否主身份）；`wg_status` 顶层 `identity` 就是所选槽位的身份。同组多身份时，唤醒指令末尾的提示会指明用**槽位键**（`primary` / `g-<n>`）当 `group`——组 id 此时在本机命中两行。
+- 带自有身份的槽位不会被普通建组/入组复用（解散/退出后身份文件保留，成为一个闲置身份）；失败的 `identity: "new"` 调用（码错、入组被拒、传输不通）会回滚刚生成的身份、不留闲置身份。
 
 ## 7. 排错
 

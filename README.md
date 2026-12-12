@@ -60,7 +60,7 @@
 
 ## 多组与多会话（M13）
 
-一个实例（一个状态目录 + 一个身份 + 一个传输端口）可以同时属于多个工作组，各组的角色可以不同：A 组当 leader、B 组当 member。例：ZCode 领导 G1（DSH 是成员），同时 DSH 领导 G2（ZCode 是成员）。一个实例只持一个身份（instanceId）；「身份不同」按「角色不同」实现。
+一个实例（一个状态目录 + 一个身份 + 一个传输端口）可以同时属于多个工作组，各组的角色可以不同：A 组当 leader、B 组当 member。例：ZCode 领导 G1（DSH 是成员），同时 DSH 领导 G2（ZCode 是成员）。一个实例默认持一个身份（instanceId）；M14 起也可以 `identity: "new"` 再挂身份，见本节末尾的「多个身份（M14）」。
 
 - **槽位**：第一个组照旧落在状态目录本身（= `primary` 槽位，老安装零迁移），之后的组各占 `<stateDir>/groups/g-<n>/`，组级文件（wg/tasks/resources/stages/下载区/唤醒与 dsh 台账）都在各自槽位里。槽位空了（解散/退出）会被复用，所以「建组→解散→再建组」的旧流程仍走 `primary`，路径与今天逐字一致。
 - **`group` 入参**（可选，19 个工具）：完整 `workGroupId`；它的唯一前缀（≥4 个字符）；本实例组里唯一的组名；槽位键（`primary` / `g-<n>`）。查无此组 → `unknown-group`；歧义 → `ambiguous-group`。省略 = 调用域的「当前组」。
@@ -77,6 +77,7 @@
 - **心跳自愈**：`wg_transfer_leader` 之后旧 leader（降为成员）继续心跳；退出后同进程再入组、解散后再以成员身份入别的组也会重新心跳——拥有传输端口的进程在每次工具调用与定时重扫后把在组槽位的循环拉回来。
 - **面板**：地址形如 `http://127.0.0.1:<端口>/?token=<令牌>`。多组时页头有组切换按钮，也可以直接用 `&group=<组>` 打开某个组；批准/派工/打断/解散作用于正在看的那个组，解散确认要输入的是**那个组**的名字。
 - **兼容性**：单组实例的行为与线上报文不变；文件布局除下面「任务与资源账本」里列的小文件外不变；工具数 23 → **25**。
+- **多个身份（M14）**：`wg_create` / `wg_join` 带 `identity: "new"`，同一个实例（同一状态目录、同一进程、同一端口）会认领一个没有身份文件的空槽、生成全新身份再建组/入组——比如在**同一个组**里当两个成员：leader 眼里就是两个普通成员行（两条队列，各自派工、各自复命），本机两个槽位各跑各的心跳；`wg_groups` 每行带 `identity`（哪个身份在跑这个槽位、是否主身份），`wg_status` 顶层 `identity` 就是所选槽位的身份。带自有身份的槽位永不被普通建组/入组复用（`"new"` 也只取没有身份文件的空槽）；失败的 `identity: "new"` 调用（码错、入组被拒、传输不通）会回滚刚生成的身份、槽位恢复成无身份空槽。同组多身份时唤醒指令末尾的提示改为让被唤醒的 agent 用**槽位键**（`primary` / `g-<n>`）当 `group`——组 id 此时在本机命中两行。
 
 ## 组织操作与本地文件（M6）
 
@@ -158,4 +159,4 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 - M13：这两本账与 stages/downloads/唤醒台账一样都是**组级**文件，按槽位落盘——`primary` 槽位就是状态目录本身（路径与从前逐字一致），其余槽位在 `<stateDir>/groups/g-<n>/`。
 - M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳），取槽的那一瞬间还有 `slot-claim.json`（空槽认领，pid+时间戳，调用收尾即删）。这些都只有哈希/pid/端口，没有新的密钥落盘。
 
-测试：`npm test`（同一套用例，全量 366 条 / 365 pass / 1 skipped，2026-12-12 口径）：它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）、`node scripts/m13-multi-group.mjs`（M13 多组，14 步）。
+测试：`npm test`（同一套用例，全量 394 条 / 391 pass / 2 fail / 1 skipped，2026-12-12 口径；两条 fail 是 multi-identity-e2e 钉 PLAN §6.9 设计 10 的钉子——同组两槽的选择器裁决与 wg_groups 行 current 按槽位比，现状与设计不符、已上报待修，修后应为 393 pass / 0 fail）：它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）、`node scripts/m13-multi-group.mjs`（M13 多组，14 步）、`node scripts/m14-multi-identity.mjs`（M14 一个实例多个身份，8 步）。
