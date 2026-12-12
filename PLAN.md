@@ -363,7 +363,7 @@ B(需要)          leader                     A(持有)
 - 会话退出后，Desktop 提供「Import N Claude Code session?」（保留历史与权限模式，不含权限授予与归档状态）。会话仍在运行时导入被拒：`1 session is still running outside this app`。实测到一次：后台会话停止后，Desktop 自己弹出了导入提示（用户确认没有点任何入口）。所以每条新的唤醒会话预计需要用户点一次「Import session」；是否每次都自动弹，只观察到这一次。
 - 导入后该会话改由 Desktop 托管（登记变成 `kind: interactive`）。此时 `claude -p <消息> --resume <sessionId>` 仍写进同一条会话（`session_id` 不变、记得上文），Desktop 里能看到后续轮次。
 - `--bg --resume <id>`：帮助文档说会话已在运行时会「启动一份副本并说明」，未实测。
-- **对唤醒通道的含义（未实现）**：首条任务用 `--bg` 起，完成后 `claude stop`，结果从 transcript（`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`）的末条助手正文取；后续任务用 `-p --resume` 接在同一条会话上。0.0.12 的 claude 通道是纯 `-p`，它的会话不进列表。
+- **对唤醒通道的含义**（0.0.13 起已实现，即 claude 通道的「后台会话模式」，见本节后文与 HANDOVER 的 M11）：首条任务用 `--bg` 起，完成后 `claude stop`，结果从 transcript（`~/.claude/projects/<cwd-slug>/<sessionId>.jsonl`）的末条助手正文取；后续任务用 `-p --resume` 接在同一条会话上。0.0.12 的 claude 通道是纯 `-p`，它的会话不进列表。
 
 ---
 
@@ -421,6 +421,26 @@ B(需要)          leader                     A(持有)
 **验收**：旧用例零改动全绿；`test/multi-group.test.mjs`、`test/multi-group-tools.test.mjs`、`test/multi-process.test.mjs`、`test/wake-lease.test.mjs`、`test/pair-code-shared.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」，外加一段 **ZCode 式多进程**：A 的状态目录由两个进程共用，非拥有者那个进程入组、发配对码，几秒内 leader 侧看到 A 在线、新成员凭那个码配对成功，拥有者退出后另一个进程接管端口；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
 
 **验收结果（2026-12-12）**：全量 316 条 / 315 pass / 1 skipped（main 上原有的 234 条零改动，只有钦定名单同步）；`scripts/m13-multi-group.mjs` 13 步全过（连跑多次）；`scripts/m13-compat-check.mjs` `COMPAT OK`——过程中它抓出了 `lastDisbanded` 的兼容差异（第 13 条），修到不改允许清单也通过。已合回 main（合并提交 `1cabbcd`）、升版 `0.2.0-alpha`、已部署到 `C:\tools\lan-peer-mcp`。真机验收待用户重启 ZCode 与 DSH，步骤写在 HANDOVER 的 M13 小节。
+
+### 6.8 运期第四批：把「已知未做」里能动手的做掉（2026-12-12 开工；用户：「那把已知未做的项目做掉吧」）
+
+**范围**（HANDOVER「已知未做」逐条过筛）：
+
+- **做**：#4 移交后旧 leader 的本地任务账本收敛；#14 测试的临时目录；M13 限制 2（同时建组/入组抢空槽）；M13 限制 3（不带 `group` 时的确定性回落）；M13 限制 4（次级槽位解散/退出后的提示）；M13 限制 1（一个实例多个身份）先做只读的可行性调查，调查后定做不做、怎么做。
+- **不用做**：PLAN §7.1 要求的「能力落差须写进工具描述」——`wg_spawn` 的描述早已写明（不替成员起会话、只排队）；§6.6 里一处过时的「未实现」标记已改正。
+- **不是待办**（环境事实或已定的取舍）：#8 一次唤醒的 token 成本、#9 appserver 的 provider 开关、#10 权限请求默认拒绝、#12 DSH renderer OOM、M13 限制 5/6（接管只认同实例的进程、空闲重扫的代价）。
+
+**设计**
+
+1. **空槽认领**：`<槽位目录>/slot-claim.json { pid, at }`，独占创建（`wx`）。`acquireEmpty()` 逐个候选槽认领：别人的有效认领（pid 活着、未超 `claimTtlMs` = 120000）跳过；失效的（pid 已死 / 超时）接管；自己的复用。现有空槽都认领不到再新建 `g-<n>`（最多再试 16 个），仍失败回新错误码 `slot-busy`。`wg_create`（组名非空）与 `wg_join`（真正入组）一律走认领——「实例不在任何组」时的 primary 也受保护；`routedCall` 收尾时释放（成功失败都不留认领文件），崩溃留下的靠 pid 已死 / 超时失效。可注入 `claimPid` / `pidAlive` / `claimTtlMs`。
+2. **不带 `group` 的回落**（仅当实例同时在多个组；单组路径逐字不变）：`wg_report` / `wg_correct` / `wg_interrupt` 带了 `taskId` → 恰好只有一个在组槽位含该任务就路由过去；`wg_tasks` → 当前组没有欠复命的任务、而恰好只有一个别的成员槽位有 → 路由过去（「欠复命」= 运行时的 `owingTasks()`，与唤醒 tick 同一判定）；其余情形照旧走当前组，不猜。显式 `group` 永远优先。
+3. **丢组提示**：登记表记住「从在组变成空」的槽位（`{ workGroupId, projectName, at, reason: "disbanded" | "left" }`，按组与按调用域各留最近 16 条）。`context().groups` 新增 `lost`（本调用域最近丢的组）与 `lastDisbanded()`（实例级最近一次解散记录 + 该槽位当前是否为空）；`wg_groups` 的载荷追加 `lost` 与 `lastDisbanded`；`unknown-group` 的报文在选择器命中丢失的组时说明原因（码不变）。
+4. **移交后的本地账本**：移交成功后把本地任务账本裁剪成成员镜像（只留分派给本机的行）——整本账已随同一次调用交给了新 leader，裁剪不丢数据。
+5. **测试的临时目录**：不动任何用例。`npm test` = `node scripts/test.mjs`：把测试子进程的 `TMP` / `TEMP` / `TMPDIR` 指到一个私有目录，跑完整目录删除。直接 `node --test` 仍不清理（文档写明）。
+
+**分波**：Z（`lib/wg-runtime.mjs`：第 4 条 + `owingTasks()`）∥ X（`lib/instance.mjs` / `lib/group-registry.mjs` / `mcp/protocol.mjs`：第 1–3 条）∥ T（`scripts/test.mjs`：第 5 条）∥ F（只读调查：多身份的可行性）。隔离 worktree `D:\DS-Harness\lan-peer-mcp-ops4`，分支 `ops-4`。
+
+**验收**：既有 316 条零改动（仅新增错误码时同步 `TOOL_ERROR_CODES` 的钦定名单）；新增用例；`scripts/m13-multi-group.mjs` 与 `scripts/m13-compat-check.mjs` 仍通过（兼容检查的允许清单不动）。
 
 ## 7. 风险与未决
 

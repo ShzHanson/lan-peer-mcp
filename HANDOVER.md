@@ -5,7 +5,7 @@
 > **全局要求 2：主 agent 协调，子代理编码。** 与用户对话的主 agent 只负责构思、设计、拆解、安排与验收；**具体编码由子代理完成**（专用类型 `coder` / `coder-flash`，走 Coding Plan 的 glm-5.3-flash；通用 `Explore` / `general-purpose` 不在该额度上），主 agent 不亲自读大文件全文、不亲自写大段代码。目的：保住主 agent 的长上下文，支撑长时间开发。子代理看不到对话历史，派工说明必须自包含（改哪里、约束、验收标准），并写明并行的其它子代理正在改哪些文件（不要碰）；验收由主 agent 自己跑 `node --test` 并核对汇报，不只看子代理的结论。
 
 > 状态：**M0–M12 全部完成 · 运期三期已交付 · M13 单实例多组多会话已实现并部署（真机验收待用户重启 ZCode 与 DSH）· 已开源 · 本机多客户端工作组实测通过**（2026-12-12）· 零依赖 · `node --test` **316 条（315 pass / 1 skipped：Windows 无 POSIX 权限位）** · MCP 工具 **25 个**
-> 版本 `0.2.0-alpha`（已部署 `C:\tools\lan-peer-mcp`，ZCode 用；DSH 侧 junction 直连本仓库）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。**待办：M13 真机验收**（步骤见下文 M13 小节末）。
+> 版本 `0.2.0-alpha`（已部署 `C:\tools\lan-peer-mcp`，ZCode 用；DSH 侧 junction 直连本仓库）· 远端 https://github.com/ShzHanson/lan-peer-mcp（public）· 决策与需求见 `PLAN.md`（同目录）——**改需求先改它**。**待办：M13 真机验收**（步骤见下文 M13 小节末）。**进行中：运期第四批**（把「已知未做」里能动手的做掉，代码在 worktree `D:\DS-Harness\lan-peer-mcp-ops4`、分支 `ops-4`，见下文「运期第四批」与 PLAN §6.8）。
 
 ## 从这里开始（新会话先读这一节）
 
@@ -233,6 +233,19 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   4. 次级槽位被解散后该槽位变空、调用域的当前组回落到第一个在组的槽位，工具面上没有「刚刚哪个组没了」的提示（记录在实例级 `disbanded.json` 里、带 `slot`）；等该槽位被新组复用后才在它的视图里显示。
   5. 端口接管只认同实例的进程（标记文件 + pid 探活）；别的状态目录的实例占口不接管，如实报 `transport-unavailable`。pid 被复用的极端情况下视图可能短暂误报，下一拍重扫自愈。
   6. 拥有端口的进程空闲时每 3 秒读几个小文件（重扫）；非拥有者每 5 秒试绑一次端口。
+
+### 运期第四批（2026-12-12 开工，用户：「那把已知未做的项目做掉吧」；进行中）
+
+把「已知未做」逐条过筛后动手做能做的。**设计与范围：`PLAN.md` §6.8**。代码在隔离 worktree `D:\DS-Harness\lan-peer-mcp-ops4`（分支 `ops-4`，从 main `0b91515` 切出，基线 316 条全绿）；主工作树停在已部署的 0.2.0-alpha。
+
+- **做**：
+  - Z 波——移交后旧 leader 的本地任务账本收敛成成员镜像（只留分派给本机的行）；把「欠复命」判定抽成运行时访问器 `owingTasks()`（与唤醒 tick 同一判定）。文件：`lib/wg-runtime.mjs`（必要时 `lib/task-store.mjs` 加一个最小方法）、新 `test/handover-ledger.test.mjs`。
+  - X 波——①空槽认领锁：`<槽位目录>/slot-claim.json { pid, at }` 独占创建，别人的有效认领跳过、失效的接管，认不到回新错误码 `slot-busy`；`wg_create`（组名非空）与 `wg_join`（真正入组）一律走认领，调用收尾释放。②不带 `group` 的确定性回落（仅多组时）：`wg_report` / `wg_correct` / `wg_interrupt` 按 `taskId` 找唯一含该任务的槽位；`wg_tasks` 在当前组没有欠复命任务、恰好只有一个别的成员槽位有时过去。③丢组提示：登记表记住「从在组变成空」的槽位，`context().groups` 新增 `lost` 与 `lastDisbanded()`，`wg_groups` 载荷追加两键，`unknown-group` 命中丢失的组时报文说明原因。文件：`lib/instance.mjs`、`lib/group-registry.mjs`、`mcp/protocol.mjs`（仅 `toolGroups` 与错误码表）、新 `test/multi-group-fallback.test.mjs`。
+  - T 波——测试的临时目录：不动任何用例，`npm test` = `node scripts/test.mjs`，把子进程的 `TMP` / `TEMP` / `TMPDIR` 指到私有目录、跑完整目录删除。文件：`scripts/test.mjs`、`package.json`（仅 `scripts.test`）、README / INSTALL 里讲测试的那一两行。
+  - F（只读调查）——「一个实例持多个身份」的可行性：身份/配对/入站鉴权/出站/隐含假设逐项读码，给出最小设计、线上兼容性、风险与替代路线；**调查回来后由主 agent 定做不做、怎么做**。
+- **不用做**：`wg_spawn` 的描述早已写明「不替成员起会话、只排队」（PLAN §7.1 的要求已满足）；PLAN §6.6 一处过时的「未实现」标记已改正。
+- **不是待办**（环境事实或已定取舍）：一次唤醒的 token 成本、appserver 的 provider 开关、权限请求默认拒绝、DSH renderer OOM、M13 限制 5/6。
+- **进度**：四路子代理进行中；回来后主 agent 逐个读实现验收 → 全量 + e2e + 兼容检查 → 提交 → 合回 main → 升版部署。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
 
