@@ -398,6 +398,7 @@ B(需要)          leader                     A(持有)
     - **端口接管**：传输或面板因 `EADDRINUSE` 没起来、且标记文件存在 ⇒ 每 5 秒（`transportRetryMs`）重试一次，谁绑上谁当拥有者（重扫槽位、起全部循环、改写标记）。覆盖「拥有者进程退出后没人再绑」与「ZCode 重启时新进程撞上还没退干净的旧进程 → 永久 `transport-unavailable`」（后者是 0.1.9 及更早就有的老毛病）。
     - **面板同理**：`<stateDir>/panel-owner.json { pid, port, at }`；本进程没起面板而标记进程活着、且 `panel-token` 读得到 ⇒ `wg_panel` 回兄弟的面板地址（`heldBy:"another-process"`），否则回现状的原因。
     - **配对码跨进程**：活码原先只在签发进程的内存里，而入站 `/v1/pair` 全部落在拥有者进程 ⇒ 兄弟会话签发的码必被拒（main 上即如此，只是没人在第二个会话里发过码）。改为**盘上的哈希记录为准**：`<stateDir>/pair-code.json { version, tokenHash, issuedAt, expiresAt, workGroupId }`（0600，**明文码照旧不落盘**）；`redeem` 先判烧录否决、再比对盘上哈希、没有记录才走原内存路径（逐字保留）；`issue` 写盘尽力而为，失败则退回「仅本进程可验」。
+    - **拥有者循环自愈**：`wg_leave` / `wg_disband` / `wg_transfer_leader` 三条路径会 `agent.stop()`，而全仓库只有实例启动与槽位生效时 `agent.start()`——于是①移交领导权后旧 leader 降为成员却再不心跳（6 秒后新 leader 眼里它离线、派不了活），②退出后同进程再入组不心跳，③解散后再以成员身份入别的组不心跳。三个都是 main 上就有的潜伏缺陷（既有用例只验移交当时的账本，没验移交之后旧 leader 还在不在）。`createHeartbeatAgent.start()` 幂等、tick 按角色收手（非成员不发请求），所以由**拥有传输端口的进程**在每次重扫之后对在组运行时补一句「没在跑就起」：工具调用的收尾、定时重扫每一拍、接管之后。运行时里那三处 `agent.stop()` 不动（非拥有者进程执行这些工具时停的是本来就没起的循环）。
     - **可注入**（测试用）：`createInstance` 的 `ownerPid`、`pidAlive`、`slotScanMs`、`transportRetryMs`。
 
 **兼容性硬约束**：现有 234 条用例逐字不变，唯一许可的改动是两处「钦定名单」随新增内容同步——工具数 23→25、`TOOL_ERROR_CODES` 追加 `unknown-group` / `ambiguous-group`；若既有用例逐字钉了某工具的 `inputSchema`，按新增可选 `group` 同步。单组实例的行为、文件布局、线上报文全部不变。
