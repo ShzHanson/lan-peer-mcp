@@ -1,7 +1,7 @@
 # 安装与挂载（MCP 客户端）
 
 > 本项目是**零依赖**的 Node 程序，不需要构建。任何支持 MCP 的客户端都能拉起它。
-> 状态：`0.2.1-alpha`（M0–M13 + 运期第四批，394 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话均已实装）。
+> 状态：`0.3.0-alpha`（M0–M14 + 运期第四批，394 条测试；含 DSH 插件面与五通道唤醒器：ZCode `cli`/`appserver`、Claude `claude`、generic、DSH `dsh` 会话注入；面板 V2 写操作、资源撤销、cli 续聊、dsh 会话台账跨重启续聊、M13 单实例多组多会话、M14 一个实例多个身份均已实装）。
 
 ## 0. 前置
 
@@ -20,9 +20,9 @@ node <仓库路径>\mcp\server.mjs
 
 ```
 cd <仓库路径>
-npm pack                       # 产出 lan-peer-mcp-0.2.1-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
+npm pack                       # 产出 lan-peer-mcp-0.3.0-alpha.tgz（含 DSH 插件面的 cordis.patch.yml）
 mkdir C:\tools\lan-peer-mcp
-tar xzf lan-peer-mcp-0.2.1-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
+tar xzf lan-peer-mcp-0.3.0-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components=1
 ```
 
 ## 2. 环境变量（都可省略）
