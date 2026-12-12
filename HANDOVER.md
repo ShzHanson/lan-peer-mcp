@@ -175,6 +175,10 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **真机验收已通过（2026-12-12）**：①入组（`wg_invite_code` `474924` → wg_join → approve → 冒烟复命「收到」）；②注入终验（leader 派任务 → 成员唤醒器读 bridge.json → POST /inject 到 DSH 回环 API → **原生会话注入成功** → 复命回执「已注入 DSH 桌面会话…（会话在 DSH 列表原生可见）」→ reported）。终验过程中还实测了失败路径的诚实复命（`dsh-app-unavailable`：token 文件路径配置错误时，重试 3 次后如实复命失败原因——失败也说话，M10.1 语义在 dsh 通道同样生效）。**注意（已记录的 v2 语义）**：复命正文是注入受理回执；被注入会话自己的结论写在 DSH 会话里（列表可见），其 wg_report 会被幂等去重。会话记录实证：`~/.dsh/sessions/--D-DS-Harness--/` 下含终验指令的会话存在。
 - **单会话连续聊真机实测（2026-12-12 06:42Z，用户提问触发）**：三棒任务 20 秒内连发 → 三条 user turn 落在**同一条会话**（`session-816da7c4`，rpcId `…738588/…758648/…763318` 逐一对应三棒派发时刻），会话目录零新增；第二棒模型回复原话「上一棒（第一棒）我按要求只回复了…这一棒我记得」——**跨唤醒记忆成立**。两个附带实证：①**宿主默认工作区实测 = `C:/Users/user/.dsh/profiles/desktop`**（不是 `D:/DS-Harness`——那是老插件时代证据目录；P3 的 wake.json 不带 workspace 时新建会话落这里）；②**DSH 重启清零续聊态**——三棒前 2 分钟 DSH 重启过（bridge.json 重写、端口 13066→1915），第一棒因此开新会话而非接 04:45 冒烟的旧会话（旧会话仍留在列表，属设计：会话归 DSH 应用管，runner 不跨重启记忆）。排查技巧：会话正文有裸 UTF-8 也有转义存储，按指令原文 grep 不中时先查 mtime 窗口（`find -newermt`）定位会话目录再解包。
 - **指定工作区真机实测（2026-12-12 07:25Z，用户指定 D:/DS-Harness）**：先发一条探针（临时把 bridgeStateFile 指向不存在路径）→ 诚实复命 `bridge-unavailable` 并按设计丢弃续聊态（这是「换工作区想让新会话生效」的标准复位途径——续聊优先于 workspace，续聊态在手时改 workspace 不会搬家）→ 恢复真实桥文件后两棒连发：第一棒在 `--D-DS-Harness--/session-ae166025` **新建会话**（目录数 439→440），记录含指令、`danger-full-access`、rpcId `…0347514`；第二棒**同会话续聊**（仍 440，rpcId `…0361051`），模型亲口复述「当前工作目录：`D:\DS-Harness`」。测后 wake.json 已恢复默认（无 workspace 键）。
+
+### 运期批次第三期（2026-12-12 立项，进行中）
+
+用户立项：「重启了 DSH 也能够继续聊」。定稿在 PLAN §6.1「dsh 续聊态持久化」——`dshSessionId` 落成员 `<stateDir>/wake-dsh-session.json`（0600 原子写，坏文件隔离），注入受理/丢弃与内存语义一一对应落盘；DSH 重启后首次唤醒读盘续上（老会话在 DSH 侧本就持久存在）；自愈：续聊路径遭 `bridge-error` → 清态并就地重建一次（workspace 此时适用），重建再败才终局。持久化钩子为注入缝，不配 = 现状逐字不变。完成后 0.1.9-alpha。**待做真机验收**：重启 DSH 后下一棒应接上重启前的会话。
 - **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
