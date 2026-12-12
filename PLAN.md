@@ -442,6 +442,32 @@ B(需要)          leader                     A(持有)
 
 **验收**：既有 316 条零改动（仅新增错误码时同步 `TOOL_ERROR_CODES` 的钦定名单）；新增用例；`scripts/m13-multi-group.mjs` 与 `scripts/m13-compat-check.mjs` 仍通过（兼容检查的允许清单不动）。
 
+### 6.9 M14 一个实例多个身份（2026-12-12 设计定稿，待实施；运期第四批的可行性调查结论）
+
+**目标**：同一个实例（一个状态目录、一个进程、一个端口）除了「主身份」，还可以有别的身份，各自在一个槽位里运行。用途：同一个应用在**同一个组**里当两个成员（两条队列、两个唤醒会话），或者以不同身份领导不同的组。
+
+**可行性调查的结论（只读，带 file:line 证据）**：①身份里**没有任何长期密钥**——`state.json` 只有 `{ instanceId, displayName, createdAt }`，`runId` 只在进程内；对端密钥都是配对当场随机生成的 32 字节 secret（成员一半放一枚进 `/v1/pair`，leader 一半回一枚）。②线上所有密钥用法 = HMAC 签名 + 同一把密钥加解密请求/响应体（v1 信封）。③入站鉴权只按 `x-peer-id` 查**唯一一张**实例级配对表；`/v1/pair` 用唯一的身份与配对码存储。④资源令牌与 `resourceKey` **按组**不按身份——第二个身份当 leader / provider 不需要另起一套。⑤对端 leader 本来就把不同 `instanceId` 当不同 peerId（两行成员、两条队列），**线上报文不用加任何字段**。调查报告里「已是成员的组再 `wg_join` 会留下坏密钥」一条经核对**不成立**：配对是两侧对称轮换，跳过入组后两边密钥仍然一致（只是白烧一枚码）。
+
+**设计**
+
+1. **身份的归属**：身份 = 一组文件（`state.json` / `peers.json` / `pair-code.json` / `burned-tokens.json`）。主身份 = 根状态目录（**零迁移**：既有的次级槽位没有自己的 `state.json`，照旧在主身份下运行）；槽位身份 = 它所在的槽位目录。**带自有身份的槽位永远在那个身份下运行**，不会被普通的建组/入组复用（普通建组/入组只取没有自有身份的空槽，没有就新建槽位目录）。
+2. **创建**：`wg_create` / `wg_join` 新增可选入参 `identity: "new"`——取一个没有自有身份的空槽（认领锁照旧），认领后在该槽位目录里生成新身份。**绝不覆盖**已有的身份文件。`identity` 不是路由选择器，只这两个工具有。
+3. **登记表**：槽位表项带上 `identity` / `identityDir` 与该身份的 `peerStore` / `pairCodeStore`（主身份的仍是实例级共享）；运行时用 `createWgRuntime({ identity: 槽位身份, shared: { peerStore, pairCodeStore, disbandStore } })`（这两个参数早就支持）。登记表暴露 `identityRoster()`：`[{ identity, peerStore, pairCodeStore, primary }]`，稳定顺序主身份在前；以及「某个 peerId 是不是本机身份」。
+4. **传输层**（唯一的安全敏感点）：
+   - `authenticate`：请求方的 `x-peer-id` 在**每个身份的配对表**里各找一次、逐个验签，第一个通过者胜出，响应用那份 `inboundSecret` 加解密。全部表都没有记录 → `unknown-peer`；有记录但都没通过 → `bad-signature`。判定顺序不变（presence → clock → replay → unknown-peer → signature），**nonce 只在验签成功后登记**。
+   - `/v1/pair`：码在每个身份的配对码存储里依次兑换，第一个不是 `no-code` 的结果为准；新对端记录写进**那个身份**的配对表，响应回那个身份的 `instanceId` / `name`。限流计数用主身份那份。`peerId` 等于本机任何一个身份 → 拒绝（防自环）。
+   - 其余处理函数里的 `identity.*` 一律改成「组包所属槽位的身份」（组包带上 `identity`）。`GET /v1/health` 仍报主身份，形状不变。
+   - 旧签名（不传 `groups` / `identityRoster`）逐字不变。
+5. **工具面**：`wg_groups` 每行追加 `identity: { instanceId, name, primary }`；`wg_status.identity` 就是所选槽位的身份（经 `ctxFor` 自然得到，不用改）；`wg_join` 的「已是该组成员」判定按身份（`memberSlot(workGroupId, instanceId)`）。
+6. **唤醒**：槽位身份的槽位沿用根 `wake.json`（或槽位自己的那份）；队列键是运行时自己的 `identity.instanceId`，天然分开。
+7. **面板与聊天**：面板显示所选组的身份；`wg_chat` 的 `from` 仍用主身份（聊天日志是实例级的）。
+8. **兼容**：单身份实例的文件布局、行为、线上报文都不变；兼容检查脚本的允许清单不动（现网目录里不会长出身份槽位）。
+9. **安全用例**：两个身份与同一个对端各有各的密钥——用身份 1 的密钥签的请求只能按身份 1 处理；失败的验签尝试不污染 nonce 重放缓存；`identity: "new"` 不覆盖已有身份文件。
+
+**分波**：M14-A（登记表 + 实例 + 工具面：槽位身份、`identity: "new"`、`identityRoster`、组包带身份）→ M14-B（传输层：鉴权逐身份、配对逐身份、处理函数改用组包身份）→ M14-C（e2e「同一实例两个身份进同一个组」+ 文档）。在运期第四批合回 main 之后的隔离 worktree 里做。
+
+**验收**：旧用例零改动全绿；新用例覆盖设计第 3–5、9 条；e2e：L 领导 G，A 以主身份入 G、再以 `identity: "new"` 入 G → L 眼里两个成员；L 给两个成员各派任务 → A 的两个槽位各拉各的队列、各自复命；两个成员行都在线；A 重启后两个身份槽位都在；`scripts/m13-compat-check.mjs` 仍 `COMPAT OK`。
+
 ## 7. 风险与未决
 
 1. **A2 的能力落差**（用户已认可）：非 DSH 的 agent 上「拉起」只能排队通知 —— 产品口径差异，须写进工具描述。
