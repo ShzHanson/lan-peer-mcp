@@ -644,6 +644,9 @@ export function transportView(ctx) {
     listening: self.listening === true,
     port: Number.isFinite(self.port) ? self.port : 0,
     reason: typeof self.reason === "string" && self.reason !== "" ? self.reason : null,
+    // M13 A1b：端点是实例级事实 —— 同实例的另一进程持有端口时，组合层在 self 上标
+    // heldBy:"another-process"，这里原样带出去；单进程场景没有这个键，形状逐字不变。
+    ...(typeof self.heldBy === "string" && self.heldBy !== "" ? { heldBy: self.heldBy } : {}),
   };
 }
 

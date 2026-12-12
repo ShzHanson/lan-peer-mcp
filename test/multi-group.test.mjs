@@ -647,17 +647,25 @@ test("⑫ 面板写端点接受 body.group 并按同一条规则路由；多组 
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
-      return { status: res.status, payload: await res.json() };
+      const text = await res.text();
+      let payload = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null; // 403 的纯文本体（写面未挂载）在这里保持 null
+      }
+      return { status: res.status, payload, text };
     }
 
     // 不带 group：作用于当前组（G1，领导）→ 正常建任务
     const plain = await post("/spawn", { peerId: b.identity.instanceId, title: "面板默认组", instruction: "落到 G1。" });
     assert.equal(plain.status, 200);
     assert.equal(plain.payload.ok, true);
-    // 带 group 指到 A 只是成员的 G2：路由过去之后工具面给出稳定的 not-leader
+    // 带 group 指到 A 只是成员的 G2：写面按所选组挂载（A1b 第 5 项的新语义）——该组不是
+    // 本实例领导 → 壳层 403 forbidden，不再透传工具面的 not-leader
     const wrong = await post("/spawn", { peerId: b.identity.instanceId, title: "面板点名", instruction: "指到 G2。", group: nameB });
-    assert.equal(wrong.status, 200);
-    assert.deepEqual(wrong.payload, { ok: false, error: "not-leader" });
+    assert.equal(wrong.status, 403);
+    assert.equal(wrong.text, "forbidden");
     // 带 group 命中 G1：照常成功（body.group 与缺省同组）
     const named = await post("/spawn", { peerId: b.identity.instanceId, title: "面板点名 G1", instruction: "也落到 G1。", group: nameA });
     assert.equal(named.status, 200);
