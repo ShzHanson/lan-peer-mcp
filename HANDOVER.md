@@ -188,7 +188,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.6-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次两波收官：attemptSeq 双缺陷修复、面板 V2 写操作、阶段补收多值、令牌烧录持久化）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，运行 0.1.3-alpha——进程内存旧版，盘上已部署 0.1.6-alpha，ZCode 重启后生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.7-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次两波收官 + SERVER_VERSION 单源化：attemptSeq 双缺陷修复、面板 V2 写操作、阶段补收多值、令牌烧录持久化）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，面板 V2 写面已上线真机确认；wg_status 版本串在 2026-12-12 重启后仍显示 0.1.3——那是修复前的旧常量，盘上已是 0.1.7-alpha 且版本串已单源化，下次重启显示即真），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，junction 直连仓库同版）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 
 ### 运期批次（2026-12-12 凌晨开工，用户离开、授权「暂由你自行安排」）
 
@@ -213,10 +213,11 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
   - **#4 移交后旧 leader tasks.json 清理：裁决不做**——merge/adopt 全量取 leader 权威、无复活通道，「靠 sync 合并」就是设计内的恢复路径；主动清空有丢数据风险，维持已知未做记录。
   - **连带修订（主 agent）**：`mcp/protocol.mjs` wg_stage_close 工具描述里的 `lastClosedStage` 表述、`scripts/m51-stage-replay.mjs` 对旧字段的直读（改为数组末条 + 旧格式回退）。
 - **批次收官**：全量 **196 条 / 195 pass / 1 skipped** 全绿（主 agent 复跑确认），版本 **0.1.6-alpha**。
+- **补刀（0.1.7-alpha，批次收官后立刻修）**：`SERVER_VERSION` 原为 `mcp/protocol.mjs` 里的硬编码字面量（停在 0.1.3）——历次升版只动 package.json，`wg_status`/initialize 一直报旧版本串，真机上「盘上 0.1.6、进程报 0.1.3」造成过误判（面板内容证明代码其实是新的）。已单源化：模块加载时读 package.json 的 `version`（取不到回退 `"unknown"` + stderr 一行，绝不阻断启动），新增协议测试钉住「SERVER_VERSION === package.json.version」、stdio 两处字面量断言改读 package.json 比对。动态导入实测：改 package.json 即时生效。全量 **197 条 / 196 pass / 1 skipped** 全绿。**教训：升版从此只动 package.json 一处**。
 - **已完成（2026-12-11，0.0.14-alpha）**：claude 通道 P2 后台会话模式（PLAN §6.6「P2 定稿」）——首条任务 `--bg` 起后台会话 + 3s 轮询 `agents --json` + transcript 取回答/失败原因 + `claude stop`（弹 Desktop 导入提示）；后续任务 `-p --resume` 续聊。新增错误码：`workspace-untrusted`、`claude-blocked`、`claude-stopped`。**env 修复三次迭代后定稿**：claude 子进程剥 `ANTHROPIC_*` / `CLAUDE_CODE_*` / `CLAUDE_CONFIG_DIR` 三组前缀且**不回填**（设了哪怕指回 `<homedir>/.claude` 本身都会把配置根迁走 → 全新状态 → 未信任/未登录；不设才走默认解析 = 登录态 + 信任记录 + settings.json 凭据，与干净终端一致）。140 条 / 139 pass / 1 skipped。**真机验收已通过（2026-12-11，用户重启 Claude Desktop 后实测）**：leader 离线派工 → 成员上线心跳拉取 → `--bg` 自动唤起（信任检查通过）→ 复命「收到」→ reported，注册表干净（只余 Desktop 自己的会话）、零残留进程。唯一未验：Desktop 弹出的导入提示与列表显示需用户肉眼确认（computer-use 会话不可用），用户回来点一次「Import session」即完成全部闭环。小坑候选：attemptSeq 推进后让到顶任务复活。
 - **子代理模型**：用户要求编码子代理跑 `glm-5.3-flash`，已建用户级类型 `~/.zcode/agents/coder.md`（`model: account:bigmodel-individual-coding-plan/GLM-5.3-Flash`，额度池用户选定；agent 类型随会话启动加载，建好后需新会话才可用——当天实测）。用户随后表示**暂缓**这条线的后续工作；派编码任务用 `subagent_type: "coder"`。
 - **远端同步**：全部已推送（github 时段性抽风，个别提交可能短暂滞留，以 `git status -sb` 的 ahead 数为准）。
-- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 196 条 / 195 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
+- **做任何一个改动的前置**：先 `cd D:\DS-Harness\lan-peer-mcp && node --test`（应 197 条 / 196 pass / 1 skipped），改完再跑一次；现有用例一条不许删、不许放宽。
 - **DSH 侧注意**：长时间会话 + 大块工具输出会把桌面 renderer 撑到 OOM（2026-12-10T11:41:53Z 实测 `Desktop renderer exited: oom`，Electron 44.7.0 / dsh-desktop 0.2.2-rc.5）。控制单轮输出体量、长会话定期重开。
 
 ## DoD 对照（PLAN §8）
@@ -225,7 +226,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 |---|---|
 | 建组 → 派工 → 执行 → 复命 → 资源取用 → 阶段总结 全链路 | 已达成（同机多进程真联调，M2–M6 各有脚本） |
 | 关掉 member 的 agent → leader 秒级显示下线，任务不丢 | 已达成（2s/6s；离线派工记 `pending`，上线补发） |
-| 全量测试绿 | `node --test` **196 条（195 pass / 1 skipped）** |
+| 全量测试绿 | `node --test` **197 条（196 pass / 1 skipped）** |
 | 文档可交接 | 本文件 + `PLAN.md` + `README.md` + `INSTALL.md` |
 
 ## 分发与安装
