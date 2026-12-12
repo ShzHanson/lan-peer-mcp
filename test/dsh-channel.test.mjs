@@ -13,6 +13,11 @@
 //
 // wake-runner 级用例全部用注入 dshFetchImpl 的假伴生桥；③ 的 runtime 级闭环用真监听
 // 127.0.0.1 随机端口的 node:http 假伴生桥 —— 绝不真跑任何外部进程、绝不碰真实 DSH 应用。
+//
+// 运期第三期 v2（PLAN §6.1「dsh 续聊态持久化」，用户立项「重启了 DSH 也能继续聊」）追加的
+// 台账用例（台账 ①-⑪）：不配缝 = 旧行为钉死；配缝（内存桩 / 真实临时目录两法并用）= 组合键
+// 续聊、模拟重启、换 workspace/permission 的分与合、bridge-unavailable 不清账、续聊被拒的
+// clear+重建、钩子抛错不阻断、文件 0600/坏 JSON 视同空/超限淘汰最旧、workspace 路径不外泄。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -36,7 +41,12 @@ import {
 import { BRIDGE_INJECT_PATH } from "../dsh-bridge/lib/index.mjs";
 import { createChatStore } from "../lib/chat-store.mjs";
 import { loadIdentity } from "../lib/identity.mjs";
-import { createWgRuntime } from "../lib/wg-runtime.mjs";
+import {
+  createDshSessionLedger,
+  createWgRuntime,
+  DSH_SESSION_LEDGER_FILE_NAME,
+  DSH_SESSION_LEDGER_MAX_RECORDS,
+} from "../lib/wg-runtime.mjs";
 import { createPeerServer } from "../mcp/peer-server.mjs";
 import { callTool } from "../mcp/protocol.mjs";
 
@@ -723,6 +733,642 @@ test("dsh ⑨ 工作区与权限（2026-12-11 定稿）：wake.json dshBridge �
     assert.equal(bare.calls[0].body.permission, DSH_DEFAULT_PERMISSION, "默认值与导出常量同一份");
   } finally {
     bare.runner.close();
+    fx2.cleanup();
+  }
+});
+
+// --- 运期第三期 v2：dsh 会话台账（PLAN §6.1「dsh 续聊态持久化」） ---------------------------
+//
+// 缝形状：dshSessionLedger = { find(ws, perm) → {sessionId}|null, record(ws, perm, sessionId), clear(ws, perm) }。
+// ws = spec 的 workspace（null = 宿主默认；落盘键里以 "" 表示），perm = 生效档（配置值 ?? 默认完全权限）。
+
+const isWindows = process.platform === "win32";
+
+/** 内存台账桩（缝测试用）：键 = (workspace, permission)，每次调用记进 calls（workspace 原样透传）。 */
+function memoryLedger() {
+  const map = new Map();
+  const calls = [];
+  const key = (workspace, permission) => `${String(workspace ?? "")}\u0000${String(permission ?? "")}`;
+  const ledger = {
+    find: (workspace, permission) => {
+      calls.push({ op: "find", workspace, permission });
+      const hit = map.get(key(workspace, permission));
+      return hit === undefined ? null : { sessionId: hit };
+    },
+    record: (workspace, permission, sessionId) => {
+      calls.push({ op: "record", workspace, permission, sessionId });
+      map.set(key(workspace, permission), sessionId);
+    },
+    clear: (workspace, permission) => {
+      calls.push({ op: "clear", workspace, permission });
+      map.delete(key(workspace, permission));
+    },
+  };
+  return { ledger, map, calls, key };
+}
+
+/** 抛错台账桩：三个方法都炸（验证 runner 吞异常 + log 一行、唤醒照常）。 */
+function throwingLedger() {
+  return {
+    find: () => {
+      throw new Error("ledger boom");
+    },
+    record: () => {
+      throw new Error("ledger boom");
+    },
+    clear: () => {
+      throw new Error("ledger boom");
+    },
+  };
+}
+
+/** runner + 假伴生桥 + 可选台账缝组装。 */
+function runnerWithBridgeAndLedger({ spec, handler, ledger = null, pollMs = 5, log = () => {} } = {}) {
+  const fake = fakeBridgeFetch(handler);
+  const runner = createWakeRunner({
+    spec,
+    dshFetchImpl: fake.fetchImpl,
+    ...(ledger !== null ? { dshSessionLedger: ledger } : {}),
+    log,
+    pollMs,
+  });
+  return { runner, calls: fake.calls };
+}
+
+/** 应答式假桥：续聊（body 带 sessionId）原样回那个 id；新建回一个全新 id（真实桥的续聊语义）。 */
+function echoBridge(prefix) {
+  let fresh = 0;
+  return (entry) => {
+    const id =
+      typeof entry.body?.sessionId === "string" && entry.body.sessionId !== ""
+        ? entry.body.sessionId
+        : `${prefix}-${(fresh += 1)}`;
+    return new Response(JSON.stringify({ ok: true, sessionId: id }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+}
+
+// --- 台账 ① ---
+
+test("dsh 台账 ① 不配缝：两条任务与现状逐字一致 —— 续聊带 sessionId，bridge-unavailable 丢弃单槽会话（旧语义钉死）", async () => {
+  const fx = bridgeFixture();
+  const sessionId = "session-noseam-0001";
+  const bridge = fakeBridge({ sessionId });
+  let down = false;
+  const { runner, calls } = runnerWithBridge({
+    spec: fx.spec,
+    handler: (entry, n) => {
+      if (down) throw new TypeError("fetch failed");
+      return bridge.handler(entry, n);
+    },
+  });
+  try {
+    const first = await runner.run({ taskId: "tl1-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.deepEqual(Object.keys(calls[0].body).sort(), ["permission", "prompt"], "首条新建：body 不带 sessionId");
+    const second = await runner.run({ taskId: "tl1-b", instruction: "第二条" });
+    assert.equal(second.ok, true);
+    assert.equal(calls[1].body.sessionId, sessionId, "现状：第二条续聊单槽会话");
+
+    down = true;
+    const third = await runner.run({ taskId: "tl1-c", instruction: "第三条" });
+    assert.equal(third.ok, false);
+    assert.equal(third.code, "bridge-unavailable");
+    assert.equal(runner.stats().hasSession, false, "现状：连接类失败丢弃单槽会话");
+
+    down = false;
+    const fourth = await runner.run({ taskId: "tl1-d", instruction: "第四条" });
+    assert.equal(fourth.ok, true);
+    assert.equal(calls[3].body.sessionId, undefined, "现状：丢弃后第四条新建（body 无 sessionId）");
+    assert.equal(calls.length, 4);
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+});
+
+// --- 台账 ② ---
+
+test("dsh 台账 ② 配缝：首条新建并 record；同组合第二条续聊（body 带 sessionId）", async () => {
+  const fx = bridgeFixture();
+  const sessionId = "session-seam-0002";
+  const bridge = fakeBridge({ sessionId });
+  const mem = memoryLedger();
+  const { runner, calls } = runnerWithBridgeAndLedger({ spec: fx.spec, handler: bridge.handler, ledger: mem.ledger });
+  try {
+    const first = await runner.run({ taskId: "tl2-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.deepEqual(Object.keys(calls[0].body).sort(), ["permission", "prompt"], "台账未命中 → 新建：body 不带 sessionId");
+    assert.deepEqual(
+      mem.calls[0],
+      { op: "find", workspace: null, permission: DSH_DEFAULT_PERMISSION },
+      "唤醒前按当前组合查台账（workspace 缺省 = null）",
+    );
+    assert.deepEqual(
+      mem.calls[1],
+      { op: "record", workspace: null, permission: DSH_DEFAULT_PERMISSION, sessionId },
+      "受理成功 → record 落账",
+    );
+
+    const second = await runner.run({ taskId: "tl2-b", instruction: "第二条" });
+    assert.equal(second.ok, true, `${second.code} ${second.message ?? ""}`);
+    assert.equal(calls[1].body.sessionId, sessionId, "同组合第二条续聊：body 带台账里的 sessionId");
+    assert.equal(second.sessionId, sessionId);
+    assert.equal(runner.stats().hasSession, true);
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+});
+
+// --- 台账 ③ ---
+
+test("dsh 台账 ③ 模拟重启：runner A record 后，全新 runner B（同一 stateDir 真实台账文件）首条唤醒即续聊", async () => {
+  const fx = bridgeFixture();
+  const sessionId = "session-restart-0003";
+  const bridge = fakeBridge({ sessionId });
+  const stateDir = tempDir("ledger-restart");
+  const ledgerA = createDshSessionLedger({ stateDir, now: () => 1000 });
+  const { runner: runnerA, calls: callsA } = runnerWithBridgeAndLedger({ spec: fx.spec, handler: bridge.handler, ledger: ledgerA });
+  try {
+    const first = await runnerA.run({ taskId: "tl3-a", instruction: "重启前" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.equal(callsA[0].body.sessionId, undefined, "A 首条：台账还空着 → 新建");
+    assert.equal(first.sessionId, sessionId);
+
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8"));
+    assert.deepEqual(
+      raw,
+      { version: 1, sessions: [{ triple: { workspace: "", permission: DSH_DEFAULT_PERMISSION }, sessionId, lastUsedAt: 1000 }] },
+      "落盘形状：version 1 + 二元组合键（宿主默认 workspace 为空串）+ 会话 id + 时间戳",
+    );
+
+    // 全新 runner B：同一 stateDir（真实文件）、全新 ledger 实例 —— 内存里什么都没有。
+    const ledgerB = createDshSessionLedger({ stateDir, now: () => 2000 });
+    const { runner: runnerB, calls: callsB } = runnerWithBridgeAndLedger({ spec: fx.spec, handler: bridge.handler, ledger: ledgerB });
+    try {
+      const resumed = await runnerB.run({ taskId: "tl3-b", instruction: "重启后" });
+      assert.equal(resumed.ok, true, `${resumed.code} ${resumed.message ?? ""}`);
+      assert.equal(callsB[0].body.sessionId, sessionId, "重启后首条唤醒即续聊：body 带台账里的 sessionId");
+      assert.equal(resumed.sessionId, sessionId);
+    } finally {
+      runnerB.close();
+    }
+  } finally {
+    runnerA.close();
+    fx.cleanup();
+    removeDir(stateDir);
+  }
+});
+
+// --- 台账 ④ ---
+
+test("dsh 台账 ④ 换 workspace → 键不同新建会话、旧组合仍在台账；换回原 workspace → 续回旧 sessionId（杀手级）", async () => {
+  const fx = bridgeFixture();
+  const W1 = "C:/ws/alpha";
+  const W2 = "C:/ws/beta";
+  const stateDir = tempDir("ledger-ws");
+  const spec = { ...fx.spec, dshBridge: { bridgeStateFile: fx.spec.dshBridge.bridgeStateFile, workspace: W1 } };
+  const ledger = createDshSessionLedger({ stateDir, now: () => 5000 });
+  const { runner, calls } = runnerWithBridgeAndLedger({ spec, handler: echoBridge("session-ws-fresh"), ledger });
+  try {
+    const first = await runner.run({ taskId: "tl4-a", instruction: "在 W1" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    const id1 = first.sessionId;
+    assert.equal(calls[0].body.workspace, W1, "workspace 原样进注入 body");
+    assert.equal(calls[0].body.sessionId, undefined, "W1 首条：新建");
+
+    // 换工作区（热加载换 spec 的等效模拟）：键不同 → 新建。
+    spec.dshBridge = { ...spec.dshBridge, workspace: W2 };
+    const second = await runner.run({ taskId: "tl4-b", instruction: "在 W2" });
+    assert.equal(second.ok, true);
+    assert.equal(calls[1].body.sessionId, undefined, "换 workspace → 新建会话");
+    const id2 = second.sessionId;
+    assert.notEqual(id2, id1);
+
+    // 旧组合仍在台账：文件里两条都在（workspace 请求值只留本机台账文件）。
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8"));
+    assert.equal(raw.sessions.length, 2);
+    assert.deepEqual(raw.sessions.map((row) => row.triple.workspace).sort(), [W1, W2].sort(), "两个组合都在台账文件里");
+    assert.deepEqual(raw.sessions.map((row) => row.sessionId).sort(), [id1, id2].sort());
+
+    // 换回原 workspace：续回旧 sessionId。
+    spec.dshBridge = { ...spec.dshBridge, workspace: W1 };
+    const third = await runner.run({ taskId: "tl4-c", instruction: "回 W1" });
+    assert.equal(third.ok, true, `${third.code} ${third.message ?? ""}`);
+    assert.equal(calls[2].body.sessionId, id1, "杀手级：换回原 workspace 续回旧 sessionId");
+    assert.equal(third.sessionId, id1);
+  } finally {
+    runner.close();
+    fx.cleanup();
+    removeDir(stateDir);
+  }
+});
+
+// --- 台账 ⑤ ---
+
+test("dsh 台账 ⑤ 换 permission → 键不同新建会话；换回原 permission → 续回旧 sessionId", async () => {
+  const fx = bridgeFixture();
+  const spec = { ...fx.spec, dshBridge: { bridgeStateFile: fx.spec.dshBridge.bridgeStateFile, permission: "workspace-write" } };
+  const mem = memoryLedger();
+  const { runner, calls } = runnerWithBridgeAndLedger({ spec, handler: echoBridge("session-perm-fresh"), ledger: mem.ledger });
+  try {
+    const first = await runner.run({ taskId: "tl5-a", instruction: "档位一" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    const id1 = first.sessionId;
+    assert.equal(mem.calls[0].permission, "workspace-write", "台账键的 permission 段 = 生效档");
+
+    spec.dshBridge = { ...spec.dshBridge, permission: "danger-full-access" };
+    const second = await runner.run({ taskId: "tl5-b", instruction: "档位二" });
+    assert.equal(second.ok, true);
+    assert.equal(calls[1].body.sessionId, undefined, "换 permission → 键不同 → 新建会话");
+    assert.notEqual(second.sessionId, id1);
+    assert.equal(mem.map.size, 2, "两个组合都在台账");
+
+    spec.dshBridge = { ...spec.dshBridge, permission: "workspace-write" };
+    const third = await runner.run({ taskId: "tl5-c", instruction: "回档位一" });
+    assert.equal(third.ok, true, `${third.code} ${third.message ?? ""}`);
+    assert.equal(calls[2].body.sessionId, id1, "换回原 permission 续回旧 sessionId");
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+});
+
+// --- 台账 ⑥ ---
+
+test("dsh 台账 ⑥ bridge-unavailable：台账不清（新 runner 仍能续），有缝时也不再丢弃内存镜像", async () => {
+  const fx = bridgeFixture();
+  const sessionId = "session-seam-0006";
+  const bridge = fakeBridge({ sessionId });
+  const stateDir = tempDir("ledger-unavail");
+  let down = false;
+  const ledgerA = createDshSessionLedger({ stateDir, now: () => 7000 });
+  const { runner, calls } = runnerWithBridgeAndLedger({
+    spec: fx.spec,
+    handler: (entry, n) => {
+      if (down) throw new TypeError("fetch failed");
+      return bridge.handler(entry, n);
+    },
+    ledger: ledgerA,
+  });
+  try {
+    const first = await runner.run({ taskId: "tl6-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.equal(first.sessionId, sessionId);
+
+    down = true;
+    const failed = await runner.run({ taskId: "tl6-b", instruction: "第二条" });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.code, "bridge-unavailable");
+    assert.equal(failed.retryable, true);
+    assert.equal(runner.stats().hasSession, true, "有缝：连接类失败不再丢弃会话（DSH 盘上会话持久存在）");
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8"));
+    assert.deepEqual(raw.sessions, [{ triple: { workspace: "", permission: DSH_DEFAULT_PERMISSION }, sessionId, lastUsedAt: 7000 }], "台账不清");
+    assert.equal(calls.length, 2, "断连在 handler 层：POST 已发出");
+
+    // 应用回来了：全新 runner（同一 stateDir、全新 ledger 实例）照样续回 —— 跨重启语义。
+    down = false;
+    const ledgerB = createDshSessionLedger({ stateDir, now: () => 7100 });
+    const { runner: runnerB, calls: callsB } = runnerWithBridgeAndLedger({ spec: fx.spec, handler: bridge.handler, ledger: ledgerB });
+    try {
+      const resumed = await runnerB.run({ taskId: "tl6-c", instruction: "第三条" });
+      assert.equal(resumed.ok, true, `${resumed.code} ${resumed.message ?? ""}`);
+      assert.equal(callsB[0].body.sessionId, sessionId, "bridge-unavailable 不清台账：新 runner 仍能续");
+    } finally {
+      runnerB.close();
+    }
+  } finally {
+    runner.close();
+    fx.cleanup();
+    removeDir(stateDir);
+  }
+});
+
+// --- 台账 ⑦ ---
+
+test("dsh 台账 ⑦ 续聊路径 bridge-error → clear + 就地重建一次（第二次 fetch body 无 sessionId）+ 成功受理 + record", async () => {
+  const fx = bridgeFixture();
+  const S1 = "session-seam-0007a";
+  const S2 = "session-seam-0007b";
+  const mem = memoryLedger();
+  let n = 0;
+  const { runner, calls } = runnerWithBridgeAndLedger({
+    spec: fx.spec,
+    handler: () => {
+      n += 1;
+      if (n === 1) return new Response(JSON.stringify({ ok: true, sessionId: S1 }), { status: 200, headers: { "content-type": "application/json" } });
+      if (n === 2) return new Response(JSON.stringify({ ok: false, error: "session-missing" }), { status: 500, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ ok: true, sessionId: S2 }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    ledger: mem.ledger,
+  });
+  try {
+    const first = await runner.run({ taskId: "tl7-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.equal(first.sessionId, S1);
+    assert.equal(mem.map.get(mem.key(null, DSH_DEFAULT_PERMISSION)), S1);
+
+    const second = await runner.run({ taskId: "tl7-b", instruction: "第二条" });
+    assert.equal(second.ok, true, `${second.code} ${second.message ?? ""}`);
+    assert.equal(second.sessionId, S2, "重建成功走既有 ok 回执路径");
+    assert.equal(calls.length, 3, "一次续聊被拒 + 一次就地重建：共三次 POST");
+    assert.equal(calls[1].body.sessionId, S1, "续聊带着台账里的会话 id 打过去");
+    assert.equal(calls[2].body.sessionId, undefined, "重建走新建路径：第二次 fetch body 无 sessionId");
+    assert.equal(calls[2].body.prompt, calls[1].body.prompt, "重建同指令重注入");
+
+    // 台账先被 clear、重建受理后 record 新会话（重建拍不再查台账 —— 强制新建）。
+    assert.deepEqual(mem.calls.map((entry) => entry.op), ["find", "record", "find", "clear", "record"], "调用序：find→record→find→clear→record");
+    assert.equal(mem.map.get(mem.key(null, DSH_DEFAULT_PERMISSION)), S2, "台账里该组合指向重建后的新会话");
+    assert.ok(runner.has("tl7-b"), "attempted 语义不变：最终受理成功才记");
+    assert.equal(runner.stats().hasSession, true);
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+});
+
+// --- 台账 ⑧ ---
+
+test("dsh 台账 ⑧ 重建再败 → 终局 bridge-error（detail 取重建那次）；新建路径被拒照现状终局、不重建", async () => {
+  const fx = bridgeFixture();
+  const S1 = "session-seam-0008";
+  const mem = memoryLedger();
+  let n = 0;
+  const { runner, calls } = runnerWithBridgeAndLedger({
+    spec: fx.spec,
+    handler: () => {
+      n += 1;
+      if (n === 1) return new Response(JSON.stringify({ ok: true, sessionId: S1 }), { status: 200, headers: { "content-type": "application/json" } });
+      if (n === 2) return new Response(JSON.stringify({ ok: false, error: "session-missing" }), { status: 400, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ ok: false, error: "still-missing" }), { status: 400, headers: { "content-type": "application/json" } });
+    },
+    ledger: mem.ledger,
+  });
+  try {
+    const first = await runner.run({ taskId: "tl8-a", instruction: "第一条" });
+    assert.equal(first.ok, true);
+
+    const second = await runner.run({ taskId: "tl8-b", instruction: "第二条" });
+    assert.equal(second.ok, false);
+    assert.equal(second.code, "bridge-error", "重建再败才终局");
+    assert.ok(second.message.includes("still-missing"), `detail 取重建那次：${second.message}`);
+    assert.equal(second.retryable, false);
+    assert.equal(second.final, true);
+    assert.equal(second.accepted, false);
+    assert.equal(runner.has("tl8-b"), false, "accepted:false：指令没被受理，不进 attempted");
+    assert.equal(calls.length, 3, "续聊被拒 + 重建一次，不再重试");
+    assert.equal(mem.map.size, 0, "clear 之后没有再 record：该组合已清掉");
+    assert.deepEqual(mem.calls.map((entry) => entry.op), ["find", "record", "find", "clear"]);
+    assert.equal(runner.stats().hasSession, false, "旧会话已死，镜像同步清掉");
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+
+  // 新建路径遭 bridge-error：照现状终局、不重建（没有可清的续聊）。
+  const fx2 = bridgeFixture();
+  const mem2 = memoryLedger();
+  let m = 0;
+  const secondRunner = runnerWithBridgeAndLedger({
+    spec: fx2.spec,
+    handler: () => {
+      m += 1;
+      return new Response(JSON.stringify({ ok: false, error: `refused-${m}` }), { status: 400, headers: { "content-type": "application/json" } });
+    },
+    ledger: mem2.ledger,
+  });
+  try {
+    const refused = await secondRunner.runner.run({ taskId: "tl8-c", instruction: "第一条" });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "bridge-error");
+    assert.ok(refused.message.includes("refused-1"));
+    assert.equal(secondRunner.calls.length, 1, "新建路径被拒不重建");
+    assert.deepEqual(mem2.calls.map((entry) => entry.op), ["find"], "只有唤醒前的 find，无 clear/record");
+  } finally {
+    secondRunner.runner.close();
+    fx2.cleanup();
+  }
+});
+
+// --- 台账 ⑨ ---
+
+test("dsh 台账 ⑨ 台账钩子抛错：异常吞掉 + log 一行，唤醒照常（台账永不阻断唤醒）", async () => {
+  const fx = bridgeFixture();
+  const sessionId = "session-seam-0009";
+  const bridge = fakeBridge({ sessionId });
+  const logs = [];
+  const { runner, calls } = runnerWithBridgeAndLedger({
+    spec: fx.spec,
+    handler: bridge.handler,
+    ledger: throwingLedger(),
+    log: (line) => logs.push(line),
+  });
+  try {
+    const first = await runner.run({ taskId: "tl9-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    assert.equal(first.sessionId, sessionId, "唤醒照常受理");
+    const findFailures = logs.filter((line) => line.includes("dsh session ledger find failed") && line.includes("ledger boom"));
+    assert.ok(findFailures.length >= 1, `吞掉的异常有一行日志：${JSON.stringify(logs)}`);
+    assert.ok(logs.some((line) => line.includes("dsh session ledger record failed")), "record 抛错同样吞掉 + log");
+
+    const second = await runner.run({ taskId: "tl9-b", instruction: "第二条" });
+    assert.equal(second.ok, true, "台账坏了不阻断下一条唤醒");
+    assert.equal(calls[1].body.sessionId, undefined, "find 一直炸 → 每条都新建（宁可新建也不卡唤醒）");
+  } finally {
+    runner.close();
+    fx.cleanup();
+  }
+});
+
+// --- 台账 ⑩ ---
+
+test("dsh 台账 ⑩ 台账文件：0600 落盘（非 Windows 断言 POSIX 位）、坏 JSON/半截/缺字段视同空台账、record 把坏文件修回来", async () => {
+  const stateDir = tempDir("ledger-file");
+  try {
+    const ledger = createDshSessionLedger({ stateDir, now: () => 9000 });
+    ledger.record("C:/ws/x", "perm-a", "sess-1");
+    const file = path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME);
+    if (!isWindows) assert.equal(fs.statSync(file).mode & 0o777, 0o600, "0600 原子写");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(file, "utf8")),
+      { version: 1, sessions: [{ triple: { workspace: "C:/ws/x", permission: "perm-a" }, sessionId: "sess-1", lastUsedAt: 9000 }] },
+    );
+
+    // 坏 JSON / 半截 / 空 / 缺字段 / 坏条目：读侧一律视同空台账，绝不抛。
+    for (const garbage of [
+      "{ half-written",
+      "",
+      "not json at all",
+      JSON.stringify({ version: 1 }),
+      JSON.stringify({ version: 1, sessions: "nope" }),
+      JSON.stringify({ version: 1, sessions: [{ sessionId: "no-triple" }] }),
+    ]) {
+      fs.writeFileSync(file, garbage, "utf8");
+      const fresh = createDshSessionLedger({ stateDir, now: () => 9001 });
+      assert.equal(fresh.find("C:/ws/x", "perm-a"), null, `视同空台账：${JSON.stringify(garbage.slice(0, 20))}`);
+    }
+
+    // 坏文件之后 record 照常工作（覆盖出一份好文件），find 随之可用。
+    fs.writeFileSync(file, "{ half-written", "utf8");
+    const repair = createDshSessionLedger({ stateDir, now: () => 9002 });
+    repair.record("C:/ws/y", "perm-b", "sess-2");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(file, "utf8")).sessions,
+      [{ triple: { workspace: "C:/ws/y", permission: "perm-b" }, sessionId: "sess-2", lastUsedAt: 9002 }],
+    );
+    assert.deepEqual(repair.find("C:/ws/y", "perm-b"), { sessionId: "sess-2" });
+  } finally {
+    removeDir(stateDir);
+  }
+});
+
+test("dsh 台账 ⑩ 条数上限 50：超限淘汰 lastUsedAt 最旧；同组合重复 record 是覆盖不是追加", async () => {
+  const stateDir = tempDir("ledger-cap");
+  try {
+    let clock = 0;
+    const ledger = createDshSessionLedger({ stateDir, now: () => (clock += 1) });
+    for (let i = 0; i <= DSH_SESSION_LEDGER_MAX_RECORDS; i += 1) {
+      ledger.record(`C:/ws/cap-${i}`, "perm", `sess-${i}`);
+    }
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8"));
+    assert.equal(raw.sessions.length, DSH_SESSION_LEDGER_MAX_RECORDS, "51 条写入 → 留 50 条");
+    assert.equal(ledger.find("C:/ws/cap-0", "perm"), null, "最旧的一条被淘汰");
+    assert.deepEqual(ledger.find("C:/ws/cap-1", "perm"), { sessionId: "sess-1" });
+    assert.deepEqual(
+      ledger.find(`C:/ws/cap-${DSH_SESSION_LEDGER_MAX_RECORDS}`, "perm"),
+      { sessionId: `sess-${DSH_SESSION_LEDGER_MAX_RECORDS}` },
+      "最新的一条在",
+    );
+    ledger.record("C:/ws/cap-1", "perm", "sess-1-b");
+    assert.deepEqual(ledger.find("C:/ws/cap-1", "perm"), { sessionId: "sess-1-b" }, "同组合覆盖");
+    const again = JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8"));
+    assert.equal(again.sessions.length, DSH_SESSION_LEDGER_MAX_RECORDS, "覆盖不涨条数");
+  } finally {
+    removeDir(stateDir);
+  }
+});
+
+test("dsh 台账 ⑩ workspace 原始路径不出现在任何日志与响应（只留本机台账文件）", async () => {
+  const fx = bridgeFixture();
+  const W1 = "C:/ws/secret-workspace";
+  const stateDir = tempDir("ledger-leak");
+  const spec = { ...fx.spec, dshBridge: { bridgeStateFile: fx.spec.dshBridge.bridgeStateFile, workspace: W1 } };
+  const bridge = fakeBridge({ sessionId: "session-seam-0010" });
+  const logs = [];
+  const ledger = createDshSessionLedger({ stateDir, now: () => 11000 });
+  const { runner } = runnerWithBridgeAndLedger({ spec, handler: bridge.handler, ledger, log: (line) => logs.push(line) });
+  try {
+    const first = await runner.run({ taskId: "tl10-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+    const second = await runner.run({ taskId: "tl10-b", instruction: "第二条" });
+    assert.equal(second.ok, true);
+
+    // 读侧形状只有 sessionId：find 交回的东西里没有 workspace。
+    assert.deepEqual(ledger.find(W1, DSH_DEFAULT_PERMISSION), { sessionId: "session-seam-0010" });
+
+    for (const haystack of [logs.join("\n"), JSON.stringify(first), JSON.stringify(second), JSON.stringify(runner.stats()), DSH_INJECT_RECEIPT]) {
+      assert.ok(!haystack.includes(W1), `workspace 路径不得外泄：${haystack.slice(0, 200)}`);
+      assert.ok(!haystack.toLowerCase().includes("c:/ws/secret"), "大小写变体同样不得出现");
+    }
+    // 对照：路径只留在本机台账文件里（这正是「只留本机文件」的落点）。
+    assert.ok(
+      fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8").includes(W1),
+      "台账文件本身存请求值（本机文件，非日志非响应）",
+    );
+  } finally {
+    runner.close();
+    fx.cleanup();
+    removeDir(stateDir);
+  }
+});
+
+// --- 台账 ⑪ ---
+
+test("dsh 台账 ⑪ 超时与打断不动台账：超时后新 runner 照样续回，打断全程无 clear", async () => {
+  // —— 超时（真实台账文件）：只放弃等待，台账不动 ——
+  const fx = bridgeFixture();
+  const sessionId = "session-seam-0011";
+  const bridge = fakeBridge({ sessionId });
+  const stateDir = tempDir("ledger-timeout");
+  let hold = false;
+  let releaseHeld = null;
+  const ledgerA = createDshSessionLedger({ stateDir, now: () => 12000 });
+  const { runner } = runnerWithBridgeAndLedger({
+    spec: { ...fx.spec, timeoutMs: 40 },
+    handler: (entry, n) => {
+      if (hold) {
+        return new Promise((resolve) => {
+          releaseHeld = () => resolve(bridge.handler(entry, n));
+        });
+      }
+      return bridge.handler(entry, n);
+    },
+    ledger: ledgerA,
+  });
+  try {
+    const first = await runner.run({ taskId: "tl11-a", instruction: "第一条" });
+    assert.equal(first.ok, true, `${first.code} ${first.message ?? ""}`);
+
+    hold = true;
+    const timed = await runner.run({ taskId: "tl11-b", instruction: "干很久" });
+    assert.equal(timed.ok, false);
+    assert.equal(timed.code, "wake-timeout");
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(path.join(stateDir, DSH_SESSION_LEDGER_FILE_NAME), "utf8")).sessions,
+      [{ triple: { workspace: "", permission: DSH_DEFAULT_PERMISSION }, sessionId, lastUsedAt: 12000 }],
+      "超时不动台账",
+    );
+
+    hold = false;
+    releaseHeld?.();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const ledgerB = createDshSessionLedger({ stateDir, now: () => 12100 });
+    const { runner: runnerB, calls: callsB } = runnerWithBridgeAndLedger({ spec: fx.spec, handler: bridge.handler, ledger: ledgerB });
+    try {
+      const resumed = await runnerB.run({ taskId: "tl11-c", instruction: "再问一句" });
+      assert.equal(resumed.ok, true, `${resumed.code} ${resumed.message ?? ""}`);
+      assert.equal(callsB[0].body.sessionId, sessionId, "超时没清台账：新 runner 仍能续回同一会话");
+    } finally {
+      runnerB.close();
+    }
+  } finally {
+    runner.close();
+    fx.cleanup();
+    removeDir(stateDir);
+  }
+
+  // —— 打断（内存桩）：cancel 不触发 clear ——
+  const fx2 = bridgeFixture();
+  const mem = memoryLedger();
+  const bridge2 = fakeBridge({ sessionId });
+  let hold2 = false;
+  const held2 = [];
+  const pending = runnerWithBridgeAndLedger({
+    spec: { ...fx2.spec, timeoutMs: 60000 },
+    handler: (entry, n) => {
+      if (hold2) {
+        return new Promise((resolve) => {
+          held2.push(() => resolve(bridge2.handler(entry, n)));
+        });
+      }
+      return bridge2.handler(entry, n);
+    },
+    ledger: mem.ledger,
+  });
+  try {
+    const first = await pending.runner.run({ taskId: "tl11-d", instruction: "第一条" });
+    assert.equal(first.ok, true);
+    hold2 = true;
+    const running = pending.runner.run({ taskId: "tl11-e", instruction: "干很久" });
+    assert.equal(await waitFor(() => held2.length === 1), true, "等第二条的 POST 挂进假桥");
+    assert.equal(pending.runner.cancel("tl11-e"), true);
+    const cancelled = await running;
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.code, "wake-cancelled");
+    assert.equal(mem.map.get(mem.key(null, DSH_DEFAULT_PERMISSION)), sessionId, "打断不动台账");
+    assert.ok(!mem.calls.some((entry) => entry.op === "clear"), "全程没有 clear 调用");
+  } finally {
+    pending.runner.close();
     fx2.cleanup();
   }
 });
