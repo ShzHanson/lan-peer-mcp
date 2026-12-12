@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // M13 兼容检查：新代码在**用户现网真实状态目录的副本**上给出的视图，与已部署旧代码（同状态
 // 的另一份副本）逐键对比 —— 证明单组实例零迁移：视图一致、文件布局只长出白名单里的新文件、
-// 且绝不长出 groups/ 槽位目录。
+// 且不长出原始目录里没有的 groups/ 条目（M13 的空槽在解散/退出之后本来就留在盘上等复用，
+// 原始目录已有的 groups/ 槽位不算新代码的手笔）。
 //
 //   node scripts/m13-compat-check.mjs [--old <旧版仓库根>] [--new <新版仓库根>] [--state-dir <目录>]...
-//     --old        默认 C:/tools/lan-peer-mcp（已部署的 0.1.9-alpha）；不存在就跳过并说明。
+//     --old        默认 C:/tools/lan-peer-mcp（当前部署在 C:\tools 的那一版）；不存在就跳过并说明。
 //     --new        默认本脚本所在仓库的根。
 //     --state-dir  可重复；默认 ~/.lan-peer-mcp 与 ~/.lan-peer-mcp-dsh 里实际存在的那些。
 //
@@ -24,8 +25,8 @@
 // 一换的 runId、成员在线判定与「最后见到」（6 秒规则随调用时刻漂移）、以及 M13 设计内的两个
 // 新顶层键（groups / current）。标量值截断到 80 个字符打印；不打印任何文件内容、密钥、令牌。
 // 文件布局：新代码跑完后，副本里相对原始目录新增的文件只允许是 transport-owner.json /
-// panel-owner.json / pair-code.json / wake-lease.json（出现哪些列哪些），且不得出现 groups/
-// 目录；原有的文件一个不少。
+// panel-owner.json / pair-code.json / wake-lease.json（出现哪些列哪些），且不得长出原始
+// 目录里没有的 groups/ 条目 —— 只看新增，原始目录本来就有的空槽不算；原有的文件一个不少。
 // 零依赖：只用 node 内置模块。恢复被 patch 的 API 不必做（进程退出即可）。
 
 import fs from "node:fs";
@@ -364,7 +365,7 @@ async function main() {
         console.log("   " + "wg_groups".padEnd(12) + ": 新代码视图（无 groups 键）");
       }
 
-      // 文件布局：新增文件只许在白名单里；不得出现 groups/；原有文件一个不少。
+      // 文件布局：新增文件只许在白名单里；不得长出原始目录里没有的 groups/ 条目；原有文件一个不少。
       const after = listAll(newCopy);
       const added = [...after].filter((rel) => !original.has(rel));
       const addedFiles = added.filter((rel) => {
@@ -378,14 +379,16 @@ async function main() {
       if (addedFiles.length > 0) console.log(`   new files   : ${addedFiles.join(", ")}`);
       else console.log(`   new files   : (none)`);
 
-      const hasGroupsDir = [...after].some((rel) => rel === "groups" || rel.startsWith("groups/"));
+      // M13 的空槽在解散/退出之后留在盘上等复用：原始目录本来就有的 groups/ 条目是合法的，
+      // 只有新代码「新长出来的」groups/ 条目才说明它把手伸进了单组实例不该动的布局。
+      const addedGroupsEntries = added.filter((rel) => rel === "groups" || rel.startsWith("groups/"));
       const missing = [...original].filter((rel) => !after.has(rel));
       const layoutProblems = [];
       if (unexpected.length > 0) layoutProblems.push(`新增了白名单之外的文件：${unexpected.join(", ")}`);
-      if (hasGroupsDir) layoutProblems.push("出现了 groups/ 目录（单组实例不该长出槽位目录）");
+      if (addedGroupsEntries.length > 0) layoutProblems.push(`长出了原始目录没有的 groups/ 条目：${addedGroupsEntries.join(", ")}`);
       if (missing.length > 0) layoutProblems.push(`原有文件缺失：${missing.join(", ")}`);
       if (layoutProblems.length === 0) {
-        console.log(`   layout      : ok (no groups/ dir)`);
+        console.log(`   layout      : ok (no new groups/ entries)`);
       } else {
         dirFailed = true;
         console.log(`   layout      : FAILED`);
