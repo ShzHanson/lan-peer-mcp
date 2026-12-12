@@ -20,6 +20,7 @@ import { PANEL_DEFAULT_PORT, PANEL_PORT_ENV } from "../lib/panel.mjs";
 import { createInstance } from "../lib/instance.mjs";
 import { resolveStateDir } from "../lib/identity.mjs";
 import { readWakeConfig } from "../lib/wake-runner.mjs";
+import { HELP_TEXT, USAGE, parseServerArgs } from "./server-args.mjs";
 
 const framer = new LineFramer();
 let stdoutBroken = false;
@@ -48,11 +49,26 @@ function envPanelPort() {
   return text.toLowerCase() === "off" ? "off" : Number(text);
 }
 
+// Command line beats environment beats default. ZCode-style clients pass `args` to the MCP
+// child but never env vars, so --state-dir / --port / --host / --panel-port are the way to run
+// a second identity (own state dir + own port) inside the same client. Strict: any parse doubt
+// refuses to start — a mistyped --state-dir must not quietly become identity #1's next process.
+// Usage text goes to stderr only: stdout is the MCP frame channel.
+const cli = parseServerArgs(process.argv.slice(2));
+if (cli.error) {
+  process.stderr.write(`invalid arguments: ${cli.error}\n${USAGE}\n`);
+  process.exit(2);
+}
+if (cli.help) {
+  process.stderr.write(`${HELP_TEXT}\n`);
+  process.exit(0);
+}
+
 const instance = createInstance({
-  port: envPort(),
-  host: envHost(),
-  stateDir: resolveStateDir(),
-  panelPort: envPanelPort(),
+  port: cli.port ?? envPort(),
+  host: cli.host ?? envHost(),
+  stateDir: cli.stateDir ?? resolveStateDir(),
+  panelPort: cli.panelPort ?? envPanelPort(),
   // M8: LAN_PEER_MCP_WAKE_CLI + LAN_PEER_MCP_WAKE_CWD 同时给齐才启用，默认关闭。
   wake: readWakeConfig(process.env),
   log,

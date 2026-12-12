@@ -145,6 +145,8 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 | `LAN_PEER_MCP_PANEL_PORT` | `7780` | M7：本机 Web 面板端口（只绑 `127.0.0.1`）；`0` = 系统分配，`off` = 不开面板 |
 | `LAN_PEER_MCP_STATE_DIR` | `~/.lan-peer-mcp` | 身份、配对、工作组、任务账本、资源与阶段快照的落盘目录（0700 目录 / 0600 文件）；M13 多组时其余槽位落 `<STATE_DIR>/groups/g-<n>/` |
 
+`PORT` / `HOST` / `PANEL_PORT` / `STATE_DIR` 这四项也可以用**命令行参数**给 `mcp/server.mjs`：`--port` / `--host` / `--panel-port` / `--state-dir`（优先级：命令行 > 环境变量 > 默认值；拼错选项、缺值、端口越界一律拒绝启动，不会悄悄回落）。不把 env 传给 MCP 子进程的客户端（ZCode）靠它挂第二个身份，配置片段见 INSTALL §3。
+
 ## 任务与资源账本
 
 - `<stateDir>/tasks.json`：leader 端是权威，member 端是本地镜像。幂等键 `(taskId, attemptSeq)`——同一对重复上报只认第一次。成员离线时派工记 `pending`（不判失败），上线第一次心跳或 `wg_tasks` 时补发为 `assigned`，并对未送达的复命重发。
@@ -153,4 +155,4 @@ LAN_PEER_MCP_WAKE_PROVIDER_CONFIG=%USERPROFILE%\.zcode\v2\provider_config.json
 - M13：这两本账与 stages/downloads/唤醒台账一样都是**组级**文件，按槽位落盘——`primary` 槽位就是状态目录本身（路径与从前逐字一致），其余槽位在 `<stateDir>/groups/g-<n>/`。
 - M13 新增的**实例级**小文件（都在状态目录根）：`transport-owner.json` / `panel-owner.json`（端口由哪个进程持有，只写不删，只有 pid+端口+时间戳）、`pair-code.json`（活码的 sha256 哈希，明文码永不落盘）；各成员槽位目录下另有 `wake-lease.json`（唤醒租约，pid+时间戳）。这些都只有哈希/pid/端口，没有新的密钥落盘。
 
-测试：`node --test`（全量 316 条 / 315 pass / 1 skipped，2026-12-12 口径）。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。
+测试：`npm test`（同一套用例，全量 316 条 / 315 pass / 1 skipped，2026-12-12 口径）：它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。多进程真联调：`node scripts/m6-org-ops.mjs`（M6 组织操作）、`node scripts/m5-two-node.mjs`（M5）、`node scripts/m4-two-node.mjs`（M4）。

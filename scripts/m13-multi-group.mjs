@@ -3,17 +3,18 @@
 //
 //   第一段（两个节点，各自独立状态目录，互为 leader / member）：
 //     1  A 建 G1                          2  B 入 G1 + A 审批
-//     3  B 建 G2（第二个槽位）            4  A 入 G2 + B 审批
-//     5  双向派工与复命（G1 与 G2 各一轮）
-//     6  wg_use / wg_status 的当前组语义
-//     7  两节点都重启 → 槽位仍在、角色不变、两个组都答得出
-//     8  B 解散 G2 → A 有界轮询到只剩 1 个组、lastDisbanded 在
-//     9  G1 移交 A→B，超过离线阈值（≥9 s）后旧 leader A 仍是 B 眼里的在线成员
+//     3  leader 侧 wg_groups 看成员计数（成员在线的那一行 active ≥ 1）
+//     4  B 建 G2（第二个槽位）            5  A 入 G2 + B 审批
+//     6  双向派工与复命（G1 与 G2 各一轮）
+//     7  wg_use / wg_status 的当前组语义
+//     8  两节点都重启 → 槽位仍在、角色不变、两个组都答得出
+//     9  B 解散 G2 → A 有界轮询到只剩 1 个组、lastDisbanded 在
+//     10 G1 移交 A→B，超过离线阈值（≥9 s）后旧 leader A 仍是 B 眼里的在线成员
 //   第二段（ZCode 式：A 的状态目录被两个进程共用，固定端口 P）：
-//     10 A2 绑不上 P → wg_status 报 heldBy:"another-process"（A1 自己没有这个键）
-//     11 B 建 G3 → A2 wg_join（经实例级视图过闸）→ B 审批 → A1 定时重扫发现新槽位并起心跳
-//     12 A1 建 G4 → A2 跨进程签发配对码 → C 兑码落在 A1 → 审批后 C 在线
-//     13 kill A1（崩溃，不优雅关闭）→ A2 接管端口 → B/C 眼里 A 仍在线（心跳由 A2 续上）
+//     11 A2 绑不上 P → wg_status 报 heldBy:"another-process"（A1 自己没有这个键）
+//     12 B 建 G3 → A2 wg_join（经实例级视图过闸）→ B 审批 → A1 定时重扫发现新槽位并起心跳
+//     13 A1 建 G4 → A2 跨进程签发配对码 → C 兑码落在 A1 → 审批后 C 在线
+//     14 kill A1（崩溃，不优雅关闭）→ A2 接管端口 → B/C 眼里 A 仍在线（心跳由 A2 续上）
 //
 // 与被测行为对应的时间常量（真实进程里改不了，全部等待都是有界轮询，不猜时序）：
 //   心跳 2 s ｜ leader 侧 6 s 判离线 ｜ 拥有者重扫槽位 3 s ｜ 端口接管重试 5 s。
@@ -272,6 +273,16 @@ try {
       return row?.status === "active" && isNewer(row.lastSeenAt, approvedAt) ? row : null;
     });
     return "B 槽位=primary，首拍真实心跳等待 " + seconds(seen.elapsedMs);
+  });
+
+  await step("leader 侧 wg_groups 看成员计数（成员在线的那一行 active ≥ 1）", async () => {
+    // 成员行的 status 是 status() 已经算好的视图行：wg_groups 的计数要按行上现成的 status 走，
+    // 不能把视图行再喂一遍 memberStatus（那会把全员判成 pending）。B 刚在上一步验过 active。
+    const groups = await groupsOf(a);
+    const g1row = groups.find((row) => row.group === g1);
+    expect(g1row, "A 的 wg_groups 里没有 G1 那一行");
+    expect(g1row.members.active >= 1, "G1 行的 members.active 不是 ≥ 1：" + JSON.stringify(g1row.members));
+    return "G1 行 members=" + JSON.stringify(g1row.members);
   });
 
   await step("B 建 G2（第二个槽位；wg_groups 报 2 个组）", async () => {

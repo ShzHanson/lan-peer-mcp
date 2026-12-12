@@ -34,6 +34,8 @@ tar xzf lan-peer-mcp-0.2.0-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 | `LAN_PEER_MCP_HOST` | `0.0.0.0` | 监听地址；只想本机可达就设 `127.0.0.1` |
 | `LAN_PEER_MCP_PANEL_PORT` | `7780` | 本机 Web 面板端口（只绑 `127.0.0.1`）；`0` = 系统分配，`off` = 不开面板 |
 
+这四项也可以用**命令行参数**给（`mcp/server.mjs`）：`--state-dir <目录>`、`--port <0-65535>`、`--host <地址>`、`--panel-port <0-65535|off>`，两种写法都行（`--port 0` / `--port=0`）。优先级 **命令行 > 环境变量 > 默认值**。ZCode 这类不把 env 传给 MCP 子进程的客户端靠它配置。参数是严格的：拼错选项、缺值、端口越界都会**拒绝启动**（退出码 2，说明只写 stderr），不会悄悄回落到默认状态目录——否则第二个身份会变成第一个实例的又一个进程。`--help` 的用法也只写 stderr（stdout 是 MCP 帧通道）。
+
 ## 3. 在 MCP 客户端里登记
 
 ### ZCode（桌面端 / CLI）
@@ -56,6 +58,21 @@ tar xzf lan-peer-mcp-0.2.0-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 ```
 
 > ZCode 上游明确警告过：**不要**把 OpenCode 风格的 `"command": ["npx", "..."]` 整串粘进来 —— 字段是分开的 `command` + `args[]`。
+
+**挂第二个身份**（同一台机器、同一个 ZCode 里以另一个成员身份入组——比如在同一个组里当两个成员）：一个状态目录就是一个身份，所以再登记一个服务器，用命令行参数给它另一个状态目录和系统分配的端口（ZCode 不传 env，所以必须走参数）：
+
+```json
+{ "mcp": { "servers": { "lan-peer-mcp-2": {
+  "type": "stdio",
+  "command": "node",
+  "args": ["C:\\tools\\lan-peer-mcp\\mcp\\server.mjs",
+           "--state-dir", "C:\\Users\\<你>\\.lan-peer-mcp-2",
+           "--port", "0",
+           "--panel-port", "off"]
+} } } }
+```
+
+`--state-dir` 要给**绝对路径**（不展开 `~`）；`--port 0` 避免和第一个身份的 7788 相撞。两个身份的工具会以不同的前缀出现（按服务器名区分），对 leader 来说就是两个普通的成员。
 
 ### Claude Desktop（Cowork / Code 会话）与其它 MCP 客户端
 
@@ -81,6 +98,8 @@ tar xzf lan-peer-mcp-0.2.0-alpha.tgz -C C:\tools\lan-peer-mcp --strip-components
 各客户端的完整互联经验（唤醒配置、会话列表可见性、配对码、多机协作）见 §8。
 
 ## 4. 冒烟测试（不装客户端也能验）
+
+跑项目自带的测试套件用 `npm test`：同一套用例（等价于 `node scripts/run-tests.mjs`），它把测试用到的临时目录放进系统临时目录下的一个私有目录、跑完即删；直接 `node --test` 不做这个清理。
 
 把下面四行写进 `req.jsonl`，然后 `node mcp/server.mjs < req.jsonl`：
 
