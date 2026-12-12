@@ -436,11 +436,15 @@ B(需要)          leader                     A(持有)
 2. **不带 `group` 的回落**（仅当实例同时在多个组；单组路径逐字不变）：`wg_report` / `wg_correct` / `wg_interrupt` 带了 `taskId` → 恰好只有一个在组槽位含该任务就路由过去；`wg_tasks` → 当前组没有欠复命的任务、而恰好只有一个别的成员槽位有 → 路由过去（「欠复命」= 运行时的 `owingTasks()`，与唤醒 tick 同一判定）；其余情形照旧走当前组，不猜。显式 `group` 永远优先。
 3. **丢组提示**：登记表记住「从在组变成空」的槽位（`{ workGroupId, projectName, at, reason: "disbanded" | "left" }`，按组与按调用域各留最近 16 条）。`context().groups` 新增 `lost`（本调用域最近丢的组）与 `lastDisbanded()`（实例级最近一次解散记录 + 该槽位当前是否为空）；`wg_groups` 的载荷追加 `lost` 与 `lastDisbanded`；`unknown-group` 的报文在选择器命中丢失的组时说明原因（码不变）。
 4. **移交后的本地账本**：移交成功后把本地任务账本裁剪成成员镜像（只留分派给本机的行）——整本账已随同一次调用交给了新 leader，裁剪不丢数据。
-5. **测试的临时目录**：不动任何用例。`npm test` = `node scripts/test.mjs`：把测试子进程的 `TMP` / `TEMP` / `TMPDIR` 指到一个私有目录，跑完整目录删除。直接 `node --test` 仍不清理（文档写明）。
+5. **测试的临时目录**：不动任何用例。`npm test` = `node scripts/run-tests.mjs`：把测试子进程的 `TMP` / `TEMP` / `TMPDIR` 指到一个私有目录，跑完整目录删除。直接 `node --test` 仍不清理（文档写明）。（脚本原名 `scripts/test.mjs`，会命中 `node --test` 的默认发现规则 `**/test.?(c|m)js` 而被当成测试文件递归执行，落地时改名。）
+6. **`wg_groups` 的成员计数**（真机验收发现，0.2.0-alpha 里就有）：`groupsView().list()` 把 `workGroup.status().members` 的视图行又喂了一次 `memberStatus()`；视图行没有 `approved` 字段，于是每个成员都被判成 `pending`。改成与协议层 `fallbackMemberCounts` 同一口径：行上已有 `status` 就直接用，没有才重算。受影响的是 `wg_groups` 每行的 `members` 与 `wg_status` 顶层的 `groups` 列表。
+7. **配对码对应的组已经不在了**（真机验收发现）：`/v1/pair` 原先把「码没带组」与「码带了组但找不到组包」混成同一种回落——后者会把来方写进配对表、并告诉它另一个组（默认组）的 id，持码人随后能成为那个组的待批成员。改成：码带组且找不到组包 → 直接回 `invalid-code`，不写配对表；码不带组的旧口径逐字不变。
 
-**分波**：Z（`lib/wg-runtime.mjs`：第 4 条 + `owingTasks()`）∥ X（`lib/instance.mjs` / `lib/group-registry.mjs` / `mcp/protocol.mjs`：第 1–3 条）∥ T（`scripts/test.mjs`：第 5 条）∥ F（只读调查：多身份的可行性）。隔离 worktree `D:\DS-Harness\lan-peer-mcp-ops4`，分支 `ops-4`。
+**分波**：Z（`lib/wg-runtime.mjs`：第 4 条 + `owingTasks()`）∥ X（`lib/instance.mjs` / `lib/group-registry.mjs` / `mcp/protocol.mjs`：第 1–3 条 + 第 6 条）∥ T（`scripts/run-tests.mjs`：第 5 条）∥ F（只读调查：多身份的可行性）∥ P（`mcp/peer-server.mjs`：第 7 条，真机验收后追加）。隔离 worktree `D:\DS-Harness\lan-peer-mcp-ops4`，分支 `ops-4`。
 
 **验收**：既有 316 条零改动（仅新增错误码时同步 `TOOL_ERROR_CODES` 的钦定名单）；新增用例；`scripts/m13-multi-group.mjs` 与 `scripts/m13-compat-check.mjs` 仍通过（兼容检查的允许清单不动）。
+
+**验收结果（2026-12-12）**：已合回 main（合并提交 `da88682`）、升版 **`0.2.1-alpha`**（`2a0d553`）、已部署到 `C:\tools\lan-peer-mcp`。全量 **366 条 / 365 pass / 0 fail / 1 skipped**（既有 316 条一字未动，新增 50 条：移交账本 4、命令行参数 20、认领锁与回落与丢组提示 19、成员计数 2、配对码的组已不存在 5）；真实多进程 e2e 14 步全过（新加的第 3 步在真实进程上钉住成员计数）；现网两个状态目录副本的兼容检查 `COMPAT OK`。认领锁另做了真实三进程撞车对比：0.2.0 上三个会话同时 `wg_create` 都回 `ok` 却是同一个组 id（互相覆盖），0.2.1 上落在 `primary` / `g-1` / `g-2` 三个槽、无残留认领文件。第 6、7 条是真机验收追加的（第 7 条单列成了传输层的一小波）。验收中确认但没改的一条边界记在 HANDOVER「已知未做」15：解散记录整个实例只存最后一条、按槽位归属，次级槽位解散后其它组的 `lastDisbanded` 显示 `null`。兼容检查脚本的 `groups/` 规则同批修正为「不得长出原始目录里没有的 `groups/` 条目」（空槽按设计留在盘上等复用，原规则会对任何建过第二个组的安装误报）。
 
 ### 6.9 M14 一个实例多个身份（2026-12-12 设计定稿，待实施；运期第四批的可行性调查结论）
 
@@ -450,12 +454,12 @@ B(需要)          leader                     A(持有)
 
 **设计**
 
-1. **身份的归属**：身份 = 一组文件（`state.json` / `peers.json` / `pair-code.json` / `burned-tokens.json`）。主身份 = 根状态目录（**零迁移**：既有的次级槽位没有自己的 `state.json`，照旧在主身份下运行）；槽位身份 = 它所在的槽位目录。**带自有身份的槽位永远在那个身份下运行**，不会被普通的建组/入组复用（普通建组/入组只取没有自有身份的空槽，没有就新建槽位目录）。
+1. **身份的归属**：身份 = 一组文件（`state.json` / `peers.json` / `pair-code.json` / `burned-tokens.json`）。主身份 = 根状态目录（**零迁移**：既有的次级槽位没有自己的 `state.json`，照旧在主身份下运行）；槽位身份 = 它所在的槽位目录。**带自有身份的槽位永远在那个身份下运行**，不会被普通的建组/入组复用（普通建组/入组只取没有自有身份的空槽，没有就新建槽位目录）。带自有身份的槽位退出/解散后变回空槽但**保留身份文件**，此后既不被普通建组/入组复用、也不被 `identity: "new"` 复用（`"new"` 只取没有身份文件的空槽）——它成了一个闲置身份，目前没有「用某个已有身份再入组」的入口（记为已知限制，需要时再加）。
 2. **创建**：`wg_create` / `wg_join` 新增可选入参 `identity: "new"`——取一个没有自有身份的空槽（认领锁照旧），认领后在该槽位目录里生成新身份。**绝不覆盖**已有的身份文件。`identity` 不是路由选择器，只这两个工具有。
 3. **登记表**：槽位表项带上 `identity` / `identityDir` 与该身份的 `peerStore` / `pairCodeStore`（主身份的仍是实例级共享）；运行时用 `createWgRuntime({ identity: 槽位身份, shared: { peerStore, pairCodeStore, disbandStore } })`（这两个参数早就支持）。登记表暴露 `identityRoster()`：`[{ identity, peerStore, pairCodeStore, primary }]`，稳定顺序主身份在前；以及「某个 peerId 是不是本机身份」。
 4. **传输层**（唯一的安全敏感点）：
    - `authenticate`：请求方的 `x-peer-id` 在**每个身份的配对表**里各找一次、逐个验签，第一个通过者胜出，响应用那份 `inboundSecret` 加解密。全部表都没有记录 → `unknown-peer`；有记录但都没通过 → `bad-signature`。判定顺序不变（presence → clock → replay → unknown-peer → signature），**nonce 只在验签成功后登记**。
-   - `/v1/pair`：码在每个身份的配对码存储里依次兑换，第一个不是 `no-code` 的结果为准；新对端记录写进**那个身份**的配对表，响应回那个身份的 `instanceId` / `name`。限流计数用主身份那份。`peerId` 等于本机任何一个身份 → 拒绝（防自环）。
+   - `/v1/pair`：码在**每个身份**的配对码存储里依次兑换，**任何一个回 `ok` 即命中**（`redeem` 的失败原因有 `mismatch` / `used` / `expired` / `no-code`，别的身份有活码但不匹配时回的是 `mismatch`，不能当成最终失败就停下）；全部失败才回 `invalid-code`。新对端记录写进**命中的那个身份**的配对表，响应回那个身份的 `instanceId` / `name`。限流计数用主身份那份。`peerId` 等于本机任何一个身份 → 拒绝（防自环）。
    - 其余处理函数里的 `identity.*` 一律改成「组包所属槽位的身份」（组包带上 `identity`）。`GET /v1/health` 仍报主身份，形状不变。
    - 旧签名（不传 `groups` / `identityRoster`）逐字不变。
 5. **工具面**：`wg_groups` 每行追加 `identity: { instanceId, name, primary }`；`wg_status.identity` 就是所选槽位的身份（经 `ctxFor` 自然得到，不用改）；`wg_join` 的「已是该组成员」判定按身份（`memberSlot(workGroupId, instanceId)`）。
