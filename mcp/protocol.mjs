@@ -121,8 +121,10 @@ export function buildInitializeResult(protocolVersion) {
 
 /**
  * Frozen vocabulary for the tool-payload error face. Never add a code without a M-plan ticket.
- * M4 (resource plane, A1/A3) opens five: a token can be bad, expired or spent, a resource can be
- * unknown or arrive corrupted. Caller mistakes on this plane stay -32602 (see callerFault).
+ * M4 (resource plane, A1/A3) opened five: a token can be bad, expired or spent, a resource can
+ * be unknown or arrive corrupted. 资源撤销（PLAN §3.1 运期第二期定稿）opens two: only the owner
+ * may revoke (not-owner), and a revoked id answers resource-revoked — "was there, taken back" —
+ * distinct from resource-not-found. Caller mistakes on this plane stay -32602 (see callerFault).
  */
 export const TOOL_ERROR_CODES = Object.freeze([
   "peer-unreachable",
@@ -135,6 +137,8 @@ export const TOOL_ERROR_CODES = Object.freeze([
   "bad-token",
   "token-expired",
   "token-reused",
+  "not-owner",
+  "resource-revoked",
 ]);
 
 const PEER_ID_SCHEMA = Object.freeze({
@@ -361,7 +365,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_request_resource",
     description:
-      "Requester side. Ask the leader for one resource by resourceId, then fetch it directly from the member that owns it (PLAN A1: the leader only forwards the endpoint and a short token) and verify its sha256. The reply is { ok, resourceId, bytes, sha256, verified } — the file lands in this machine's own download area and its local path is never returned. Failures carry a stable code: resource-not-found / bad-token / token-expired / token-reused / resource-corrupt / peer-unreachable / peer-refused.",
+      "Requester side. Ask the leader for one resource by resourceId, then fetch it directly from the member that owns it (PLAN A1: the leader only forwards the endpoint and a short token) and verify its sha256. The reply is { ok, resourceId, bytes, sha256, verified } — the file lands in this machine's own download area and its local path is never returned. Failures carry a stable code: resource-not-found / resource-revoked (the owner took it back) / bad-token / token-expired / token-reused / resource-corrupt / peer-unreachable / peer-refused.",
     inputSchema: {
       type: "object",
       properties: {
@@ -376,9 +380,26 @@ export const TOOLS = Object.freeze([
     },
   }),
   Object.freeze({
+    name: "wg_revoke_resource",
+    description:
+      "Provider side. Take back one resource this machine registered (PLAN §3.1 资源撤销): the local bytes are deleted immediately and the entry stays listed with revoked:true until its normal 24-hour expiry, so the audit trail survives. The leader is told over the same wire as registration (signed metadata-only call); if the leader is unreachable the notice is queued and re-sent on the next wg_tasks, and a repeated notice is harmless — the leader keeps the first revokedAt. Only the owner can revoke: a resourceId that is not in this machine's own ledger is refused with a stable code (not-owner / resource-not-found) and nothing is touched anywhere. Revocation is permanent — registering the same file again yields a new resourceId.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        resourceId: {
+          type: "string",
+          pattern: "^[0-9a-zA-Z_-]{8,64}$",
+          description: "The resourceId from wg_resources (this machine's own registration).",
+        },
+      },
+      required: ["resourceId"],
+      additionalProperties: false,
+    },
+  }),
+  Object.freeze({
     name: "wg_catalog",
     description:
-      "Leader side. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. No paths and no tokens ever appear here.",
+      "Leader side. List every resource registered in this work group: resourceId, ownerPeerId, filename, bytes, sha256 and expiresAt. This is what a member is pointed at before it runs wg_request_resource. A resource its owner revoked stays listed with revoked:true and revokedAt until its normal expiry (transparent and auditable; it can no longer be fetched — the leader stops issuing tokens for it). No paths and no tokens ever appear here.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   }),
   Object.freeze({
@@ -960,6 +981,8 @@ async function toolTasks(input, ctx) {
     synced: sync.ok === true,
     pulled: sync.pulled ?? 0,
     resent: sync.resent ?? 0,
+    // 资源撤销补发数（PLAN §3.1）：随同一条拉取通路把 leader 没确认过的撤销告知补上。
+    revokes: sync.revokes ?? 0,
     count: tasks.length,
     tasks,
   };
@@ -1013,7 +1036,7 @@ async function toolReport(input, ctx) {
  *     peerStore: { get(peerId) }, pairCodeStore: { issue() },
  *     transport: { pair, join, heartbeat, leave, tasks, report, pushTask, state },
  *     tasks: { spawn, interrupt, correct, report, sync, queue, summary }, taskStore,
- *     resources: { register, request, list, catalog }, resourceStore, resourceIndex,
+ *     resources: { register, request, revoke, list, catalog }, resourceStore, resourceIndex,
  *     stages: { snapshot, append, last }, summary() -> { summaryText, stats }, stageClose({ stageName, nextStage }),
  *     self: { port, listening, reason }, now?: () => number,
  *     protocolVersion?: string,
@@ -1066,6 +1089,8 @@ export function callTool(name, args, ctx) {
       return toolResources(input, ctx);
     case "wg_request_resource":
       return toolRequestResource(input, ctx);
+    case "wg_revoke_resource":
+      return toolRevokeResource(input, ctx);
     case "wg_catalog":
       return toolCatalog(input, ctx);
     case "wg_summary":
@@ -1158,6 +1183,37 @@ async function toolRequestResource(input, ctx) {
     bytes: out.bytes,
     sha256: out.sha256,
     verified: out.verified === true,
+  });
+}
+
+/**
+ * Provider-side revocation (PLAN §3.1 资源撤销). The stable refusals come back as isError
+ * payloads with frozen codes (not-owner / resource-not-found / peer-unreachable), the same face
+ * wg_request_resource uses — a revocation that could not happen says so, and nothing moved.
+ */
+async function toolRevokeResource(input, ctx) {
+  const resources = requireResources(ctx);
+  const resourceId = input.resourceId;
+  if (typeof resourceId !== "string" || !RESOURCE_ID_PATTERN.test(resourceId)) {
+    throw new InvalidParamsError("wg_revoke_resource requires a 'resourceId' as returned by wg_resources");
+  }
+  let out;
+  try {
+    out = await resources.revoke({ resourceId });
+  } catch (err) {
+    throw callerFault(err);
+  }
+  if (out.ok !== true) return errorResult(out.code ?? "peer-refused", out.message ?? "revocation failed");
+  ctx.log?.(`wg_revoke_resource id=${resourceId} delivered=${out.delivered === true} duplicate=${out.duplicate === true}`);
+  return textResult({
+    ok: true,
+    resourceId,
+    revoked: true,
+    revokedAt: out.meta?.revokedAt ?? null,
+    filename: out.meta?.filename ?? null,
+    delivered: out.delivered === true,
+    delivery: deliveryView(out.delivery),
+    ...(out.duplicate === true ? { duplicate: true } : {}),
   });
 }
 

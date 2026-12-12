@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { createChatStore } from "../lib/chat-store.mjs";
 import { loadIdentity } from "../lib/identity.mjs";
 import { createWgRuntime } from "../lib/wg-runtime.mjs";
-import { createPeerServer, CAPABILITIES } from "../mcp/peer-server.mjs";
+import { createPeerServer, CAPABILITIES, MAX_BODY_BYTES, ROUTE_BODY_LIMITS } from "../mcp/peer-server.mjs";
 import { callTool } from "../mcp/protocol.mjs";
 import { ENC_HEADER, ENC_VERSION, decryptJson, encryptJson } from "../lib/wire-crypto.mjs";
 import { authHeaders, newNonce, newSecret } from "../lib/peer-auth.mjs";
@@ -20,8 +20,9 @@ import {
   memberStatus,
 } from "../lib/workgroup.mjs";
 import { createHeartbeatAgent } from "../lib/wg-agent.mjs";
-import { fetchHealth, httpRequest, pairWithPeer } from "../lib/wg-client.mjs";
+import { fetchHealth, httpRequest, pairWithPeer, WireError } from "../lib/wg-client.mjs";
 import { PAIR_CODE_TTL_MS, PEERS_FILE_NAME } from "../lib/pair-store.mjs";
+import { TASK_REPORT_MAX_CHARS } from "../lib/task-store.mjs";
 import {
   deriveWrapKey,
   generateKeyPair,
@@ -265,6 +266,124 @@ test("pairing: bad-request shapes and a 429 once wrong codes pile up", async () 
     assert.equal(limited.status, 429);
     assert.equal(JSON.parse(limited.text).error, "rate-limited");
   } finally {
+    await a.close();
+  }
+});
+
+test("/v1/pair body cap: a body just under 8 KiB still pairs (the padding field is ignored)", async () => {
+  const a = await startNode({ label: "pair-cap-under" });
+  try {
+    // The 定稿 numbers themselves: the wg routes keep the 256 KiB default, only /v1/pair is tight.
+    assert.equal(MAX_BODY_BYTES, 256 * 1024);
+    assert.deepEqual(ROUTE_BODY_LIMITS, { "/v1/pair": 8 * 1024 });
+
+    const body = {
+      code: a.ctx.pairCodeStore.issue().code,
+      peerId: randomUUID(),
+      peerName: "padded-member",
+      secret: newSecret(),
+      port: 1,
+    };
+    // Pad right up to (but not including) the 8 KiB route cap: an oversized-but-legal pair body
+    // must still pair, so the tightening cannot bite a real pairing (code/endpoint/name only).
+    const base = Buffer.byteLength(JSON.stringify(body), "utf8");
+    body.pad = "x".repeat(ROUTE_BODY_LIMITS["/v1/pair"] - base - 64);
+    const payload = Buffer.from(JSON.stringify(body), "utf8");
+    assert.ok(payload.length > 8 * 1024 - 128, "the probe body really rides just under the cap");
+    assert.ok(payload.length < ROUTE_BODY_LIMITS["/v1/pair"], "and stays under it");
+
+    const res = await httpRequest({
+      method: "POST",
+      url: `${a.url}/v1/pair`,
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: payload,
+    });
+    assert.equal(res.status, 200);
+    const reply = JSON.parse(res.text);
+    assert.equal(reply.ok, true);
+    assert.equal(typeof reply.secret, "string");
+    assert.ok(a.ctx.peerStore.get(body.peerId) !== null, "the padded pair stored the peer record");
+  } finally {
+    await a.close();
+  }
+});
+
+test("/v1/pair body cap: a body over 8 KiB is dropped with the over-limit face and burns no code", async () => {
+  const a = await startNode({ label: "pair-cap-over" });
+  try {
+    const code = a.ctx.pairCodeStore.issue().code;
+    const peerId = randomUUID();
+    const payload = Buffer.from(
+      JSON.stringify({ code, peerId, peerName: "too-big", secret: newSecret(), pad: "x".repeat(9000) }),
+      "utf8",
+    );
+    assert.ok(payload.length > ROUTE_BODY_LIMITS["/v1/pair"], "over the pair cap");
+    assert.ok(payload.length < MAX_BODY_BYTES, "but far under the 256 KiB default");
+
+    // The over-limit face is connection-level: the server drops the socket mid-body, so no HTTP
+    // reply of any kind arrives — exactly what a >MAX_BODY_BYTES body has always gotten anywhere.
+    await assert.rejects(
+      httpRequest({
+        method: "POST",
+        url: `${a.url}/v1/pair`,
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: payload,
+      }),
+      (err) =>
+        err instanceof WireError
+          && err.status === 0
+          && /hang up|reset|ECONNRESET|EPIPE/i.test(err.message),
+      "an over-cap pair body must be refused at the body gate with no HTTP response",
+    );
+    assert.equal(a.ctx.peerStore.get(peerId), null, "the oversized attempt stored nothing");
+
+    // Nothing was burned either: the same code still pairs with a normal body (so the body gate
+    // sits before the pair handler — no rate-limit failure, no one-shot code wasted).
+    const retry = await httpRequest({
+      method: "POST",
+      url: `${a.url}/v1/pair`,
+      headers: { "content-type": "application/json; charset=utf-8" },
+      body: Buffer.from(
+        JSON.stringify({ code, peerId, peerName: "retry-ok", secret: newSecret(), port: 1 }),
+        "utf8",
+      ),
+    });
+    assert.equal(retry.status, 200);
+    assert.equal(JSON.parse(retry.text).ok, true);
+  } finally {
+    await a.close();
+  }
+});
+
+test("/v1/pair body cap is pair-only: a ~16 KiB legal report body still rides the 256 KiB default", async () => {
+  const a = await startNode({ label: "cap-report-a" });
+  let b = null;
+  try {
+    b = await startNode({ label: "cap-report-b" });
+    const created = await tool(a, "wg_create", { projectName: "cap-report" });
+    const joined = await tool(b, "wg_join", { code: created.pairCode.code, endpoint: a.url });
+    await tool(a, "wg_approve", { peerId: b.identity.instanceId });
+
+    // wg_join already paired: the member signs with the outbound secret of its leader record.
+    const leaderRecord = b.ctx.peerStore.get(a.identity.instanceId);
+    assert.ok(leaderRecord, "wg_join stored the leader peer record on the member");
+
+    // A legal report at the 4000-char limit: 4000 CJK code points ≈ 12 KB of UTF-8, so the
+    // enveloped wire body lands around 16 KiB — past where a pair body would already be dead.
+    const text = "报".repeat(TASK_REPORT_MAX_CHARS);
+    const payloadBytes = Buffer.byteLength(JSON.stringify({ workGroupId: joined.workGroup.workGroupId, taskId: "no-such-task", attemptSeq: 1, text }), "utf8");
+    assert.ok(payloadBytes > ROUTE_BODY_LIMITS["/v1/pair"], `the plain body (${payloadBytes}B) is over the pair cap`);
+    const res = await signedHttp(a, {
+      reqPath: "/v1/wg/report",
+      body: { workGroupId: joined.workGroup.workGroupId, taskId: "no-such-task", attemptSeq: 1, text },
+      secret: leaderRecord.outboundSecret,
+      senderId: b.identity.instanceId,
+    });
+    assert.equal(res.status, 200, "the ~16 KiB report body passed the body gate");
+    assert.equal(res.body.error, "unknown-task", "the leader fully parsed it and hit the handler");
+    assert.notEqual(res.body.error, "bad-request", "it was not mangled by the transport");
+  } finally {
+    if (b) await b.close();
     await a.close();
   }
 });

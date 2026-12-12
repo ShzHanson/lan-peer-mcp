@@ -93,7 +93,7 @@ test("SERVER_VERSION 单源：与 package.json 的 version 相等（升版只动
 // wg_invite_code（PLAN §6.6，对既有组重发一次性配对码），M7 再加 wg_panel（PLAN §6.1，本地只读
 // Web 看板的取址工具），断言仍是**精确相等**，只是列表随里程碑增长：新增工具必须显式写进这里，
 // 不会被 "包含" 之类的宽松比较放过。
-test("TOOLS is the exact tool table: twenty-two named tools with object inputSchema", () => {
+test("TOOLS is the exact tool table: twenty-three named tools with object inputSchema", () => {
   assert.ok(Array.isArray(TOOLS));
   assert.deepEqual(
     TOOLS.map((tool) => tool.name),
@@ -113,6 +113,7 @@ test("TOOLS is the exact tool table: twenty-two named tools with object inputSch
       "wg_register_resource",
       "wg_resources",
       "wg_request_resource",
+      "wg_revoke_resource",
       "wg_catalog",
       "wg_summary",
       "wg_stage_close",
@@ -204,6 +205,7 @@ test("handleMessage: initialize / ping / tools/list", () => {
     "wg_register_resource",
     "wg_resources",
     "wg_request_resource",
+    "wg_revoke_resource",
     "wg_catalog",
     "wg_summary",
     "wg_stage_close",

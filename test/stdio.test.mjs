@@ -136,6 +136,7 @@ test("stdio handshake: initialize / initialized / tools/list / tools/call wg_sta
         "wg_register_resource",
         "wg_resources",
         "wg_request_resource",
+        "wg_revoke_resource",
         "wg_catalog",
         "wg_summary",
         "wg_stage_close",

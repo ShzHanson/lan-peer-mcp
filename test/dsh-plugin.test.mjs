@@ -26,11 +26,17 @@ function removeDir(dir) {
 }
 
 // The two services apply() is allowed to touch: tools.register and effect. Nothing else.
+// The logger collects its lines so a test can assert on what apply() logged.
 function fakeCtx() {
   const registered = [];
   const disposers = [];
+  const logs = [];
   const ctx = {
-    logger: { info() {} },
+    logger: {
+      info(line) {
+        logs.push(String(line));
+      },
+    },
     tools: {
       register(tool) {
         registered.push(tool);
@@ -40,7 +46,34 @@ function fakeCtx() {
       disposers.push(fn());
     },
   };
-  return { ctx, registered, disposers };
+  return { ctx, registered, disposers, logs };
+}
+
+/**
+ * A stub instance for the overrides.createInstance seam: apply() derives the spec from the
+ * config and hands it here, so a test observes exactly what would reach the real factory
+ * (panelPort included) without binding a port or touching a stateDir.
+ */
+function stubCreateInstance(seen) {
+  return function createInstance(spec) {
+    seen.push(spec);
+    let closed = false;
+    return {
+      status() {
+        return {
+          identity: null,
+          transport: { listening: false, reason: closed ? "closed" : "stub" },
+          wake: { enabled: false },
+        };
+      },
+      async callTool(name) {
+        return { content: [{ type: "text", text: JSON.stringify({ ok: false, stub: name }) }] };
+      },
+      async close() {
+        closed = true;
+      },
+    };
+  };
 }
 
 async function listenOnce(port) {
@@ -260,5 +293,85 @@ test("⑥ the DSH face's panel port is OS-assigned: wg_panel listens on a port t
   } finally {
     for (const dispose of disposers) await dispose();
     removeDir(stateDir);
+  }
+});
+
+test("⑦ panelPort config default: apply hands createInstance panelPort 0 (OS-assigned, as M7 did)", async () => {
+  const stateDir = tempStateDir("panel-default");
+  const { ctx, registered, disposers, logs } = fakeCtx();
+  const seen = [];
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir }, { createInstance: stubCreateInstance(seen) });
+
+    assert.equal(seen.length, 1, "apply builds exactly one instance");
+    const spec = seen[0];
+    assert.equal(spec.panelPort, 0, "no config.panelPort → the 0 default (the OS picks), nothing else");
+    assert.equal(spec.port, 0);
+    assert.equal(spec.stateDir, stateDir);
+    assert.equal(typeof spec.log, "function");
+    assert.equal(spec.wake !== undefined, true, "the wake config still travels with the spec");
+
+    // The default stays silent (nothing to explain) and the tools still register: the stub
+    // instance answered the tool-face wiring exactly like the real one would.
+    assert.equal(registered.map((tool) => tool.name).join(","), TOOLS.map((tool) => tool.name).join(","));
+    assert.equal(logs.some((line) => line.includes("panelPort")), false, "the default logs nothing about panelPort");
+  } finally {
+    for (const dispose of disposers) await dispose();
+    removeDir(stateDir);
+  }
+});
+
+test("⑧ panelPort config: a valid number and \"off\" reach createInstance verbatim", async () => {
+  const seen = [];
+  const { ctx, registered, disposers, logs } = fakeCtx();
+  try {
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("panel-num"), panelPort: 17890 }, {
+      createInstance: stubCreateInstance(seen),
+    });
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("panel-off"), panelPort: "off" }, {
+      createInstance: stubCreateInstance(seen),
+    });
+    await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("panel-zero"), panelPort: 0 }, {
+      createInstance: stubCreateInstance(seen),
+    });
+
+    assert.equal(seen.length, 3);
+    assert.equal(seen[0].panelPort, 17890, "a positive integer = that fixed panel port");
+    assert.equal(seen[1].panelPort, "off", "\"off\" = no panel at all");
+    assert.equal(seen[2].panelPort, 0, "an explicit 0 stays 0 (OS-assigned), not the instance default 7780");
+    assert.equal(
+      logs.some((line) => line.includes("panelPort") && line.includes("not usable")),
+      false,
+      "usable values log nothing",
+    );
+    // Every apply still wired the full tool table through the stubbed instance.
+    assert.equal(registered.length, TOOLS.length * 3);
+  } finally {
+    for (const dispose of disposers) await dispose();
+  }
+});
+
+test("⑨ panelPort config unusable: falls back to 0, logs one line, the plugin still starts", async () => {
+  const seen = [];
+  const { ctx, registered, disposers, logs } = fakeCtx();
+  const badValues = ["banana", -1, 70000, 1.5, true];
+  try {
+    for (const panelPort of badValues) {
+      const before = logs.length;
+      await apply(ctx, { port: 0, host: "127.0.0.1", stateDir: tempStateDir("panel-bad"), panelPort }, {
+        createInstance: stubCreateInstance(seen),
+      });
+      assert.equal(seen[seen.length - 1].panelPort, 0, `panelPort ${JSON.stringify(panelPort)} falls back to 0`);
+      const panelLines = logs.slice(before).filter((line) => line.includes("panelPort"));
+      assert.equal(panelLines.length, 1, `exactly one explanatory line for panelPort ${JSON.stringify(panelPort)}`);
+      assert.match(panelLines[0], /not usable/);
+      assert.match(panelLines[0], /default 0/);
+    }
+
+    // 一个坏配置不拖垮整个插件：五次 apply 全部把完整工具表注册了出去。
+    assert.equal(registered.length, TOOLS.length * badValues.length);
+    assert.equal(seen.length, badValues.length);
+  } finally {
+    for (const dispose of disposers) await dispose();
   }
 });

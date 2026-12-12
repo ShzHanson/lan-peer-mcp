@@ -51,8 +51,12 @@ export const DEFAULT_HOST = "0.0.0.0";
 export const HOST_ENV = "LAN_PEER_MCP_HOST";
 export const CAPABILITIES = Object.freeze(["pair", "workgroup", "heartbeat"]);
 // M6: a handover body carries the whole task ledger and resource catalog, so the cap had to grow
-// past the old 64 KiB. It still bounds every route, /v1/pair included (which is why it stays small).
+// past the old 64 KiB. It still bounds every route; /v1/pair is tighter via ROUTE_BODY_LIMITS
+// below — a pairing body only ever carries code/peerId/peerName/secret/port, so 8 KiB is an
+// order of magnitude of headroom for the one unauthenticated POST.
 export const MAX_BODY_BYTES = 256 * 1024;
+/** Per-route overrides on top of MAX_BODY_BYTES; every route not listed here keeps the default. */
+export const ROUTE_BODY_LIMITS = Object.freeze({ "/v1/pair": 8 * 1024 });
 export const RESOURCE_PATH_PREFIX = "/v1/res/";
 export const PEER_NAME_MAX_CHARS = 64;
 
@@ -71,13 +75,13 @@ function send(res, status, payload, secret = null) {
   res.end(text);
 }
 
-function readBody(req) {
+function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > limit) {
         reject(Object.assign(new Error("body-too-large"), { code: "body-too-large" }));
         req.destroy();
         return;
@@ -539,6 +543,48 @@ export function createPeerServer({
   }
 
   /**
+   * Member → leader: "I took that resource of mine back" (PLAN §3.1 资源撤销). Mirrors
+   * /v1/wg/resource: the owner is the authenticated caller, never a body field. Idempotent: a
+   * repeated notice keeps the FIRST revokedAt and answers duplicate:true, so the resend after a
+   * lost ack only ever marks the entry once. A non-owner gets a stable refusal and the catalog
+   * row is untouched — the leader never force-revokes bytes it does not hold.
+   */
+  function wgResourceRevoke(res, auth, body) {
+    const state = workGroupStore.raw();
+    if (!state || state.role !== "leader") {
+      return send(res, 200, { ok: false, error: "not-leader" }, auth.secret);
+    }
+    if (state.workGroupId !== body.workGroupId) {
+      return send(res, 200, { ok: false, error: "workgroup-mismatch" }, auth.secret);
+    }
+    if (!state.members[auth.peerId]) {
+      return send(res, 200, { ok: false, error: "not-a-member" }, auth.secret);
+    }
+    if (!resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
+    const resourceId = body.resourceId;
+    if (typeof resourceId !== "string" || !RESOURCE_ID_PATTERN.test(resourceId)) {
+      return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
+    }
+    const revokedAt = typeof body.revokedAt === "string" ? body.revokedAt : "";
+    if (Number.isNaN(Date.parse(revokedAt))) {
+      return send(res, 400, { ok: false, error: "bad-request" }, auth.secret);
+    }
+    const entry = resourceIndex.get(resourceId);
+    if (!entry) return send(res, 200, { ok: false, error: "unknown-resource" }, auth.secret);
+    if (entry.ownerPeerId !== auth.peerId) {
+      return send(res, 200, { ok: false, error: "not-owner" }, auth.secret);
+    }
+    const marked = resourceIndex.markRevoked({ resourceId, revokedAt });
+    workGroupStore.touch(auth.peerId, { runId: body.runId });
+    return send(
+      res,
+      200,
+      { ok: true, resourceId, revoked: true, revokedAt: marked?.revokedAt ?? null, duplicate: marked?.duplicate === true },
+      auth.secret,
+    );
+  }
+
+  /**
    * Member → leader: "may I fetch this resource?" The leader checks its ledger (does it exist,
    * who owns it, is that owner reachable) and answers with endpoint + token + exp. The leader
    * moves no bytes: this reply IS the whole A1 relay.
@@ -561,6 +607,11 @@ export function createPeerServer({
     if (!resourceIndex) return send(res, 200, { ok: false, error: "no-resource-ledger" }, auth.secret);
     const entry = resourceIndex.get(resourceId);
     if (!entry) return send(res, 200, { ok: false, error: "unknown-resource" }, auth.secret);
+    if (entry.revoked === true) {
+      // 停发取用令牌（PLAN §3.1 资源撤销）：撤销过的 id 不再签 token，请求方拿到稳定的
+      // resource-revoked（区别于 unknown-resource —— 「曾经有，被撤了」是诚实的信息）。
+      return send(res, 200, { ok: false, error: "resource-revoked" }, auth.secret);
+    }
     if (typeof state.resourceKey !== "string" || state.resourceKey === "") {
       return send(res, 200, { ok: false, error: "no-resource-key" }, auth.secret);
     }
@@ -808,6 +859,7 @@ export function createPeerServer({
       "/v1/wg/task",
       "/v1/wg/resource",
       "/v1/wg/resource-request",
+      "/v1/wg/resource-revoke",
       "/v1/wg/stage",
       "/v1/wg/disband",
       "/v1/wg/handover",
@@ -818,7 +870,9 @@ export function createPeerServer({
 
     let rawBody;
     try {
-      rawBody = await readBody(req);
+      // Route → cap lookup first, the default for everything the table does not name; the
+      // over-limit face (and the 413 mapping below) is the exact same code either way.
+      rawBody = await readBody(req, ROUTE_BODY_LIMITS[url.pathname] ?? MAX_BODY_BYTES);
     } catch (err) {
       return send(res, err?.code === "body-too-large" ? 413 : 400, { ok: false, error: "bad-request" });
     }
@@ -850,6 +904,8 @@ export function createPeerServer({
         return wgResource(res, auth, opened.body);
       case "/v1/wg/resource-request":
         return wgResourceRequest(req, res, auth, opened.body);
+      case "/v1/wg/resource-revoke":
+        return wgResourceRevoke(res, auth, opened.body);
       case "/v1/wg/stage":
         return wgStage(req, res, auth, opened.body);
       case "/v1/wg/disband":
