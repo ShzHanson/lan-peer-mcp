@@ -367,6 +367,44 @@ B(需要)          leader                     A(持有)
 
 ---
 
+### 6.7 M13 单实例多组多会话（2026-12-12 定稿；用户授权调查后自排）
+
+**目标**：一个实例（一个状态目录、一个身份）同时属于多个工作组，各组的角色可以不同（A 组 leader、B 组 member）；同一应用里的多个会话可以各自使用不同的组。例：ZCode 领导 G1（DSH 是成员），同时 DSH 领导 G2（ZCode 是成员）。一个实例只持一个身份（instanceId）；「身份不同」按「角色不同」实现，一个实例持多个身份留作后续。
+
+**调查结论（2026-12-12 实测与读码）**
+
+- **ZCode 每个聊天会话各起一个服务进程**（探针实测：新建会话后 `server.mjs` 进程 1→2，创建时刻等于会话创建时刻；子代理不另起进程），全部共用同一个状态目录；只有最先绑上端口的进程拥有传输端口和面板，其余进程 `transport.listening=false`；成员心跳循环只在拥有端口的进程里启动。进程随会话存活，会话归档后不会立即退出。⇒ ZCode 的「单实例多会话」现实是「多进程共享一份状态」：会话级状态只能放进程内存，新会话从默认组开始；组选择靠显式 `group` 或进程内粘性默认。
+- **DSH 一个进程一个插件实例**，工具 `execute(args)` 目前不接收调用方会话（能否拿到见 HANDOVER M13 调查①）。⇒ 同一 DSH 进程的所有会话共用一个实例。
+- **唤醒循环没有单写者保护**（`wakeTick` 只判断「唤醒已启用 + 本地角色是 member」）：任何读到同一状态目录的进程都会挑任务去唤醒。至今没出事是因为 ZCode 侧一直是 leader；一旦实例在某个组里当 member 且有多个会话进程（包括被唤醒会话自己的进程），就会重复唤醒。⇒ M13 必须带「每组一个唤醒者」的租约。
+- **配对**：`/v1/pair` 对已配对的对端不拒绝，而是轮换双方密钥并刷新记录——同一对节点可以再配对一次（互为 leader 可行）。但响应里的 `workGroupId` 取自单一的 `workGroupStore`，多组时必须改成「这个配对码所属的组」。
+- **状态归属**：实例级只有 `state.json`（身份）、`peers.json`（配对表）、`burned-tokens.json`、`panel-token`、聊天日志；其余（wg/tasks/resources/stages/downloads/wake/dsh 台账）都是组级。`disbanded/<id>.json` 按组一文件，多组安全；`disbanded.json` 只存最后一条。
+
+**设计：组合层多组，不重写单组运行时**
+
+1. **槽位（slot）**。一个实例 = 身份 + 配对表 + 一个传输端口（共享）+ N 个槽位，每个槽位一个 `createWgRuntime`（它仍是单组的、经过实战的代码）。**现有平铺状态目录就是 `primary` 槽位（零迁移）**；其余槽位落 `<stateDir>/groups/g-<n>/`，各自有完整的组级文件。槽位里没有 `wg.json` 即为空槽，可被复用（空槽优先于新建目录，空 `primary` 最优先）。槽位里组被解散/退出后变回空槽，所以「建组→解散→再建组」的旧流程仍走 `primary`，与今天逐字一致。
+2. **选择器**。工具参数 `group` 的取值：完整 `workGroupId`；或它的唯一前缀（≥4 个字符）；或本实例的组里唯一的组名（`projectName` 全等）；或槽位键 `primary`。歧义 → `ambiguous-group`，找不到 → `unknown-group`。
+3. **当前组（默认组）按调用域记**。调用域（scope）= 调用方的会话标识（DSH 面若拿得到会话 id）或进程级 `default`（stdio 面每个会话一个进程，所以进程级即会话级）。未指定 `group` 时作用于当前组；初始当前组 = `primary`（若它在组里），否则编号最小的在组槽位。`wg_use { group }` 切换当前组；`wg_create` / `wg_join` 成功后新槽位成为该调用域的当前组。当前组所在槽位失效（解散/退出）时，指向它的调用域回落到初始规则。
+4. **建组与入组走空槽**。`wg_create`：实例不在任何组 → `primary`（旧路径）；当前组是本实例领导且同名 → 返回已有组（保留今天的幂等）；否则取一个空槽新建组。`wg_join { code, endpoint }`：取一个空槽；配对后若发现本实例已是该组的成员，则不再入组，切当前组并回 `{ ok:true, joined:false, already:true }`。`wg_leave` / `wg_disband` 只作用于 `group`（或当前组）所指的那一个槽位。`wg_transfer_leader` 之后该槽位角色变为 member，按成员槽位的规则启动循环。
+5. **共享与分组**。`createWgRuntime` 新增可选 `shared = { peerStore, pairCodeStore, disbandStore }`：给了就用给定的（实例级、建在根目录），没给就照旧从自己的 `stateDir` 建（旧用法逐字不变）。配对码一个实例同时只有一个（沿用现状），但带上「签发它的组」：`pairCodeStore.issue({ workGroupId })`、`redeem` 成功时回 `{ ok, workGroupId }`，`/v1/pair` 响应回码所属的组（码没带组时回落到「唯一那个组」——旧行为）。
+6. **传输层按组路由**。`createPeerServer` 除了保留现有的「一袋子 store」签名，再接受一个 `groups` 解析器：`byWorkGroupId(id)`、`all()`。带 `workGroupId` 的路由（join/heartbeat/tasks/report/task 推送/resource/resource-revoke/resource-request/stage/disband/handover）先按 id 找到组再处理，找不到回 `workgroup-mismatch`（现状口径）。不带的路由：`/v1/pair` 用共享配对码存储；`/v1/wg/leave` 优先用请求体里的 `workGroupId`（新客户端带上），没有则在「该 peer 是成员」的组里找（旧客户端只可能在一个组里）；`GET /v1/res/<id>` 逐组找资源并用该组的 `resourceKey` 验签；`GET /v1/wg/state` 无 `workGroupId` 且只有一个组时照旧，否则要求带参数。
+7. **工具面**。除 `wg_groups` / `wg_use` / `wg_create` / `wg_join` / `wg_chat` / `wg_panel` 外，每个工具的入参新增可选 `group`。新增 `wg_groups`（列出本实例的全部组：id、组名、角色、是否当前、成员数、任务数，无路径）与 `wg_use { group }`。`wg_status` 顶层追加 `groups`（同上清单）与 `current`，其余键不变；`lastDisbanded` 只显示该组的记录。工具实现函数仍然只面对一个组的 `context`，外加一个 `context.groups` 视图：`{ multi, current, list(), use(selector), memberSlot(workGroupId) }`。
+8. **唤醒按槽位**。每个成员槽位有自己的唤醒运行器与 dsh 会话台账（台账文件在槽位目录里，天然分组）。槽位目录下有 `wake.json` 就用它，否则继承根目录的 `wake.json`（在槽位生效/进程启动时决定）。**唤醒租约**：每个槽位同一时刻只有一个进程当唤醒者——`<槽位目录>/wake-lease.json { pid, at }`，tick 真正有活要干时才读写它：租约是自己的 → 续期并继续；别人的且进程还活着、时间戳未过期 → 这一拍不唤醒；进程已死或时间戳过期 → 接管（写入后回读确认）。`close()` 时若是自己的就删掉。单进程场景（现有全部用例、e2e 脚本、DSH 面）等于没有租约竞争，行为不变。
+9. **唤醒契约带组**。实例同时在多个组里时，唤醒指令追加一行：本实例属于多个工作组，调用 `wg_tasks` / `wg_report` 时必须带 `group`（值为本任务所在组的 workGroupId）。只有一个组时契约文本逐字不变。
+10. **面板**。`/state?group=` 选择要看的组，响应为 `{ status(所选组), groups, current, tasks, stages, wake }`；写端点接受请求体里的 `group`。界面加组切换（后一波）。
+11. **多进程可见性**（ZCode）：每次工具调用前重新扫描槽位目录（只看各槽位 `wg.json` 的有无），有变化才重建运行时——另一个会话进程新建/解散的槽位，这一进程下一次调用时就能看到。只有拥有传输端口的进程为新出现的成员槽位启动心跳循环；唤醒者的唯一性由租约保证。
+
+**兼容性硬约束**：现有 234 条用例逐字不变，唯一许可的改动是两处「钦定名单」随新增内容同步——工具数 23→25、`TOOL_ERROR_CODES` 追加 `unknown-group` / `ambiguous-group`；若既有用例逐字钉了某工具的 `inputSchema`，按新增可选 `group` 同步。单组实例的行为、文件布局、线上报文全部不变。
+
+**分波**
+
+- **A1 核心组合层**：`lib/group-registry.mjs`（新）、`lib/wg-runtime.mjs`（`shared`、配对码带组）、`lib/pair-store.mjs`、`mcp/peer-server.mjs`（解析器）、`lib/instance.mjs`（登记表接线、`callTool(name, args, scope)` 路由、槽位生命周期）。
+- **A2 工具面**：`mcp/protocol.mjs`（`group` 入参、`wg_groups` / `wg_use`、`wg_status` 追加、建组/入组的槽位语义）。
+- **A3 唤醒**：租约、契约带组、`wake.json` 继承。
+- **B DSH 会话域**（视调查①）：工具 `execute` 拿到调用方会话 id 时，按会话记当前组。
+- **C 收尾**：面板组切换、多进程 e2e 脚本（两个节点互为 leader/member）、真实状态目录副本的兼容检查、INSTALL / HANDOVER。
+
+**验收**：旧用例零改动全绿；`test/multi-group.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
+
 ## 7. 风险与未决
 
 1. **A2 的能力落差**（用户已认可）：非 DSH 的 agent 上「拉起」只能排队通知 —— 产品口径差异，须写进工具描述。
