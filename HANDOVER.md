@@ -173,14 +173,18 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 - **通道语义**：首条任务注入新会话，后续任务 `promptSession` 续用同一 `dshSessionId`；**异常收尾不杀会话**（会话归 DSH 应用管）——超时/取消只放弃等待，注入的会话稍后仍可完成并 wg_report 落账；错误码：`dsh-app-unavailable`（DSH 应用没开/端口不通，retryable）、`dsh-error`（会话消失等终局）。
 - **用户侧一次性配置**（已完成）：Desktop profile 的 lan-peers 条目 `allowRemotePrompts: true` + `listenPort: 17788` + `dshTokenFile`（已有）；`D:/DS-Harness` 在 CLI 信任表（`hasTrustDialogAccepted` 正斜杠键）。
 - **真机验收已通过（2026-12-12）**：①入组（`wg_invite_code` `474924` → wg_join → approve → 冒烟复命「收到」）；②注入终验（leader 派任务 → 成员唤醒器读 bridge.json → POST /inject 到 DSH 回环 API → **原生会话注入成功** → 复命回执「已注入 DSH 桌面会话…（会话在 DSH 列表原生可见）」→ reported）。终验过程中还实测了失败路径的诚实复命（`dsh-app-unavailable`：token 文件路径配置错误时，重试 3 次后如实复命失败原因——失败也说话，M10.1 语义在 dsh 通道同样生效）。**注意（已记录的 v2 语义）**：复命正文是注入受理回执；被注入会话自己的结论写在 DSH 会话里（列表可见），其 wg_report 会被幂等去重。会话记录实证：`~/.dsh/sessions/--D-DS-Harness--/` 下含终验指令的会话存在。
-- **单会话连续聊真机实测（2026-12-12 06:42Z，用户提问触发）**：三棒任务 20 秒内连发 → 三条 user turn 落在**同一条会话**（`session-816da7c4`，rpcId `…738588/…758648/…763318` 逐一对应三棒派发时刻），会话目录零新增；第二棒模型回复原话「上一棒（第一棒）我按要求只回复了…这一棒我记得」——**跨唤醒记忆成立**。两个附带实证：①**宿主默认工作区实测 = `C:/Users/user/.dsh/profiles/desktop`**（不是 `D:/DS-Harness`——那是老插件时代证据目录；P3 的 wake.json 不带 workspace 时新建会话落这里）；②**DSH 重启清零续聊态**——三棒前 2 分钟 DSH 重启过（bridge.json 重写、端口 13066→1915），第一棒因此开新会话而非接 04:45 冒烟的旧会话（旧会话仍留在列表，属设计：会话归 DSH 应用管，runner 不跨重启记忆）。排查技巧：会话正文有裸 UTF-8 也有转义存储，按指令原文 grep 不中时先查 mtime 窗口（`find -newermt`）定位会话目录再解包。
-- **指定工作区真机实测（2026-12-12 07:25Z，用户指定 D:/DS-Harness）**：先发一条探针（临时把 bridgeStateFile 指向不存在路径）→ 诚实复命 `bridge-unavailable` 并按设计丢弃续聊态（这是「换工作区想让新会话生效」的标准复位途径——续聊优先于 workspace，续聊态在手时改 workspace 不会搬家）→ 恢复真实桥文件后两棒连发：第一棒在 `--D-DS-Harness--/session-ae166025` **新建会话**（目录数 439→440），记录含指令、`danger-full-access`、rpcId `…0347514`；第二棒**同会话续聊**（仍 440，rpcId `…0361051`），模型亲口复述「当前工作目录：`D:\DS-Harness`」。测后 wake.json 已恢复默认（无 workspace 键）。
+- **单会话连续聊真机实测（2026-12-12 06:42Z，用户提问触发）**：三棒任务 20 秒内连发 → 三条 user turn 落在**同一条会话**（`session-816da7c4`，rpcId `…738588/…758648/…763318` 逐一对应三棒派发时刻），会话目录零新增；第二棒模型回复原话「上一棒（第一棒）我按要求只回复了…这一棒我记得」——**跨唤醒记忆成立**。两个附带实证：①**宿主默认工作区实测 = `C:/Users/user/.dsh/profiles/desktop`**（不是 `D:/DS-Harness`——那是老插件时代证据目录；P3 的 wake.json 不带 workspace 时新建会话落这里）；②**DSH 重启清零续聊态**——三棒前 2 分钟 DSH 重启过（bridge.json 重写、端口 13066→1915），第一棒因此开新会话而非接 04:45 冒烟的旧会话（旧会话仍留在列表，属当时的内存语义：会话归 DSH 应用管，runner 不跨重启记忆）。**此限制自 0.1.9 起已由会话台账消除**——见「运期批次第三期」真机验收。排查技巧：会话正文有裸 UTF-8 也有转义存储，按指令原文 grep 不中时先查 mtime 窗口（`find -newermt`）定位会话目录再解包。
+- **指定工作区真机实测（2026-12-12 07:25Z，用户指定 D:/DS-Harness）**：先发一条探针（临时把 bridgeStateFile 指向不存在路径）→ 诚实复命 `bridge-unavailable` 并按当时的内存语义丢弃续聊态（当时这是「换工作区想让新会话生效」的复位途径——续聊优先于 workspace，续聊态在手时改 workspace 不会搬家；**0.1.9 起台账按工作区组合键，不再需要任何复位**，见第三期验收②）→ 恢复真实桥文件后两棒连发：第一棒在 `--D-DS-Harness--/session-ae166025` **新建会话**（目录数 439→440），记录含指令、`danger-full-access`、rpcId `…0347514`；第二棒**同会话续聊**（仍 440，rpcId `…0361051`），模型亲口复述「当前工作目录：`D:\DS-Harness`」。测后 wake.json 已恢复默认（无 workspace 键）。
 
-### 运期批次第三期（2026-12-12 立项，代码收官待真机验收）
+### 运期批次第三期（2026-12-12 立项，全部完成、真机验收通过）
 
 用户立项：「重启了 DSH 也能够继续聊」，并出示老插件开发 agent 的说明——老插件 `lan-peers/lib/session-ledger.mjs`（P2a）正是干这件事的：组合键会话台账落盘、0600 原子写 + 写后回读校验、坏文件回空绝不抛。**用户准许参考、老插件仓库只读不改**（铁律重申）。据此 PLAN §6.1 定稿升级为 v2：单键持久化 → **组合键台账**（(workspace, permission) 二元键——换工作区自动新建、换回来续回旧会话，探针复位退役）；`bridge-unavailable` 不清台账（会话在 DSH 盘上活着，这正是跨重启依据）；会话真被删（续聊 bridge-error）→ 清该组合 + 就地重建一次。实现为注入缝（find/record/clear），不配 = 现状逐字不变。
 
-**实现结果（0.1.9-alpha，子代理交付、主 agent 验收）**：`lib/wake-runner.mjs` 缝 `dshSessionLedger`（三法齐备才认，吞异常 + log，不配 = 旧语义逐字不变）；`lib/wg-runtime.mjs` 新增 `createDshSessionLedger`（`<stateDir>/dsh-session-ledger.json`，0600 原子写 + 写后回读校验 + 坏文件视同空 + 上限 50 淘汰最旧 + 组合键 `path.resolve`+`toLowerCase`，workspace 原始路径永不进日志/响应）。+13 用例（含杀手级：换工作区新建→换回续旧；模拟重启：全新 runner 从真实台账文件续上；bridge-unavailable 台账不清；重建失败终局；钩子抛错吞掉）。全量 **234 条 / 233 pass / 1 skipped** 全绿（主 agent 复跑）。**待做真机验收**：①重启 DSH → 派一棒（建新会话+落台账）→ **再重启一次 DSH** → 再派一棒应接上同一条会话；②换工作区→新建、换回→续旧（无需任何复位手段）。
+**实现结果（0.1.9-alpha，子代理交付、主 agent 验收）**：`lib/wake-runner.mjs` 缝 `dshSessionLedger`（三法齐备才认，吞异常 + log，不配 = 旧语义逐字不变）；`lib/wg-runtime.mjs` 新增 `createDshSessionLedger`（`<stateDir>/dsh-session-ledger.json`，0600 原子写 + 写后回读校验 + 坏文件视同空 + 上限 50 淘汰最旧 + 组合键 `path.resolve`+`toLowerCase`，workspace 原始路径永不进日志/响应）。+13 用例（含杀手级：换工作区新建→换回续旧；模拟重启：全新 runner 从真实台账文件续上；bridge-unavailable 台账不清；重建失败终局；钩子抛错吞掉）。全量 **234 条 / 233 pass / 1 skipped** 全绿（主 agent 复跑）。
+- **真机验收已通过（2026-12-12 08:07–08:13Z，用户两次重启 DSH 配合）**：
+  - **①跨重启续聊**：第一次重启后派第一棒 → 新建会话 `session-23b8c711`，台账落账 `("", danger-full-access) → 23b8c711`；**第二次重启**（桥发现文件重写、端口 9856→2028）后派第二棒 → 会话目录数**不变**（5→5）、台账 id **不变**（仅 lastUsedAt 刷新），第二棒的 rpcId `…003965` 与第一棒的 `…861588` 并列在同一条会话记录里；模型回复原话复述了第一棒的指令与它当时的回答，并**自行指出「系统上下文里的 Web GUI 地址已从 9856 变成 2028，印证了重启确实发生」**（与我观察到的桥端口变化一致——两棒之间确实隔着一次真实重启的独立佐证）。
+  - **②换工作区新建、换回续旧**（无需任何复位手段）：wake.json 切到 `D:/DS-Harness` → 探针 A 新建会话 `4f58c454`（该工作区 440→441，默认工作区 5 条不动），台账两条并存；切回默认 → 探针 B **续回 `23b8c711`**（默认工作区仍 5 条，记录里第三个 rpcId `…149616`），模型复述出了重启后那一棒的问答。
+  - 测后 wake.json 已恢复默认（无 workspace 键）。台账文件：`~/.lan-peer-mcp-dsh/dsh-session-ledger.json`。
 - **测试**：test/dsh-channel.test.mjs 8 条（配置门/注入形状/成功闭环 runtime 级/续聊/连接失败 retryable/超时保留会话/hasSession/受理后失败与打断）。163 条 / 162 pass / 1 skipped。
 
 ### M12 P3 · 注入会话的工作区与权限选择（2026-12-11，子代理实现，主 agent 验收）
@@ -196,7 +200,7 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ### 接手续做（2026-12-10 深夜交接点）
 
-- **现状**：`0.1.8-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次第一期两波 + SERVER_VERSION 单源化 + 第二期三项：cli 续聊、资源撤销、路由限额/panelPort）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，面板 V2 写面已上线真机确认；盘上 0.1.8-alpha 待下次 ZCode 重启生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，junction 直连仓库同版）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
+- **现状**：`0.1.9-alpha`（M11 + M7 V1/V2 + M12 全部完成；运期批次第一期两波 + SERVER_VERSION 单源化 + 第二期三项：cli 续聊、资源撤销、路由限额/panelPort、第三期 dsh 会话台账跨重启续聊——全部收官）。组 `e0f868f0`「lan-peer-mcp 联调（ZCode×Claude）」：leader = ZCode 侧 `0c5cb7a4`（7788，面板 V2 写面已上线真机确认；盘上 0.1.9-alpha 待下次 ZCode 重启生效），member = Claude Desktop `6c634a2e`（离线）+ DSH `3c11014a`（active，junction 直连仓库同版）。旧组 `3debd229` 已解散快照。`node scripts/m10-acceptance-e2e.mjs` 可重复验证 ZCode 唤醒链路（真实模型调用，会花钱）。
 
 ### 运期批次（2026-12-12 凌晨开工，用户离开、授权「暂由你自行安排」）
 
@@ -258,9 +262,9 @@ LAN_PEER_MCP_PORT=0 LAN_PEER_MCP_STATE_DIR=<临时目录>   # 端口 0 = 系统�
 
 ## 分发与安装
 
-- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.4-alpha.tgz`（含 `cordis.patch.yml` 与 `dsh-bridge/` 子包）。`files` = `mcp` / `lib` / `dsh-bridge` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
+- 打包：`npm pack` → `dist/lan-peer-mcp-0.1.9-alpha.tgz`（含 `cordis.patch.yml` 与 `dsh-bridge/` 子包）。`files` = `mcp` / `lib` / `dsh-bridge` / `README.md` / `INSTALL.md` / `cordis.patch.yml`。
 - 本机安装：解包到 `C:\tools\lan-peer-mcp`（旧版改名为 `lan-peer-mcp.bak-<ts>` 保留，未删）。
-- 安装副本自测：`version=0.1.0-alpha`、`transport.listening=true`、22 个工具齐全。
+- 安装副本自测：`version=0.1.9-alpha`、`transport.listening=true`、23 个工具齐全。
 - **ZCode 侧**：`~/.zcode/cli/config.json` 的 `mcp.servers["lan-peer-mcp"]` 指向 `C:\tools\lan-peer-mcp\mcp\server.mjs`；换版本后**必须重启 ZCode**（运行中的进程持有旧代码），状态目录不动所以 `instanceId` 不变。
 - **DSH 侧**：profile `package.json` 加 `lan-peer-mcp: link:<仓库>` + `dsh.profile.bundles` 加 `lan-peer-mcp`；`node_modules/lan-peer-mcp` 建 junction；插件行由包内 `cordis.patch.yml` 提供（`port 7789` / `stateDir C:/Users/user/.lan-peer-mcp-dsh`）。重启后 `7789` 监听、21 个 `wg_*` 出现在工具表（M11 起）。
 
