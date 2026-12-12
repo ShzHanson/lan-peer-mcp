@@ -171,6 +171,15 @@ const GROUP_SCHEMA = Object.freeze({
     "Optional — which work group of this instance to act on (full workGroupId, a unique prefix of it, or the group's unique project name); omit for the current group.",
 });
 
+// M14（PLAN §6.9 设计 2）：identity: "new" 只出现在 wg_create / wg_join 上 —— 在这台机器上
+// 用一个全新的身份做这件事（组合层认领一个无自有身份的空槽并在槽位目录里生成新身份）。
+// 路由层（lib/instance.mjs）在分发前把它剥掉，工具实现永远不读它 —— 与 group 选择器同一套缝。
+const IDENTITY_SCHEMA = Object.freeze({
+  type: "string",
+  enum: ["new"],
+  description: 'Optional "new" — do this on a brand-new identity of this machine.',
+});
+
 export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_status",
@@ -185,7 +194,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_groups",
     description:
-      "Multi-group plane, no arguments. List every work group this instance belongs to: workGroupId, project name, role (leader|member), whether it is the calling scope's current group, member counts by status (active, pending, offline) and task counts by status. With a single group this answers exactly that one group, so nothing changes for a single-group instance. Switch the current group with wg_use; individual tools accept an optional group argument to act on another group without switching. No filesystem path is ever returned.",
+      "Multi-group plane, no arguments. List every work group this instance belongs to: workGroupId, project name, role (leader|member), the identity that runs that group's slot (instanceId, name, whether it is this machine's primary identity), whether it is the calling scope's current group, member counts by status (active, pending, offline) and task counts by status. With a single group this answers exactly that one group, so nothing changes for a single-group instance. Switch the current group with wg_use; individual tools accept an optional group argument to act on another group without switching. No filesystem path is ever returned.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   }),
   Object.freeze({
@@ -219,7 +228,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_create",
     description:
-      `Leader side. Create this machine's work group (role=leader) and hand out one one-shot 6-digit pairing code with its expiry, so a member can run wg_join({ code, endpoint }). Not implemented in M2: inviting an unpaired machine, more than one group per machine, and removing a group.`,
+      `Leader side. Create this machine's work group (role=leader) and hand out one one-shot 6-digit pairing code with its expiry, so a member can run wg_join({ code, endpoint }). Not implemented in M2: inviting an unpaired machine, more than one group per machine, and removing a group. Pass identity: "new" to do this on a brand-new identity of this machine.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -228,6 +237,7 @@ export const TOOLS = Object.freeze([
           maxLength: PROJECT_NAME_MAX_CHARS,
           description: "Human-readable project name for this work group.",
         },
+        identity: IDENTITY_SCHEMA,
       },
       required: ["projectName"],
       additionalProperties: false,
@@ -275,7 +285,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: "wg_join",
     description:
-      "Member side. With { code, endpoint } it pairs with the leader that issued that code (POST /v1/pair) and then joins (POST /v1/wg/join), recording role=member. With no arguments it reports this machine's current group view. M2 also accepts an invite passively (a leader's wg_invite turns this machine into a member); a member never creates its own group.",
+      'Member side. With { code, endpoint } it pairs with the leader that issued that code (POST /v1/pair) and then joins (POST /v1/wg/join), recording role=member. With no arguments it reports this machine\'s current group view. M2 also accepts an invite passively (a leader\'s wg_invite turns this machine into a member); a member never creates its own group. Pass identity: "new" to do this on a brand-new identity of this machine.',
     inputSchema: {
       type: "object",
       properties: {
@@ -288,6 +298,7 @@ export const TOOLS = Object.freeze([
           type: "string",
           description: "The leader's http://host:port, used for both pairing and joining.",
         },
+        identity: IDENTITY_SCHEMA,
       },
       required: [],
       additionalProperties: false,
@@ -768,6 +779,9 @@ function toolCreate(input, ctx) {
     ok: true,
     workGroup: ctx.workGroup.status(),
     pairCode: { code: pairCode.code, expiresAt: pairCode.expiresAt },
+    // M14：身份回显 —— ctx.identity 经组合层的 ctxFor 已是所选槽位的身份（identity: "new"
+    // 建的组回新身份，普通建组回主身份）。只回 instanceId 与名字，路径永不过协议。
+    identity: { instanceId: ctx.identity.instanceId, name: ctx.identity.displayName },
   });
 }
 
@@ -926,7 +940,13 @@ async function toolJoin(input, ctx) {
   // M13 (PLAN §6.7 第4条)：配对已经发生（双方密钥已轮换，配对表必须刷新），但如果本实例已经
   // 是这个组的成员，就不再调 /v1/wg/join、也不写槽位 —— 只把调用域的当前组切过去再回报。
   // 没有 groups 视图的单组实例走不到这里，行为与从前逐字一致。
-  const slot = typeof ctx.groups?.memberSlot === "function" ? ctx.groups.memberSlot(pairing.workGroupId) : null;
+  // M14（PLAN §6.9 设计 5）：成员判定按身份 —— ctx.identity 是本次调用所选槽位的身份。
+  // 「主身份已是成员、身份 2 也要入同一个组」不再被误判成 already：memberSlot 第二参让登记表
+  // 挑「以这个身份运行的那个槽位」，别的身份的槽位不算数。
+  const slot =
+    typeof ctx.groups?.memberSlot === "function"
+      ? ctx.groups.memberSlot(pairing.workGroupId, ctx.identity.instanceId)
+      : null;
   if (slot) {
     ctx.groups?.use?.(pairing.workGroupId);
     ctx.log?.(`wg_join workGroupId=${pairing.workGroupId} already a member; switched current group, join skipped`);
@@ -974,6 +994,8 @@ async function toolJoin(input, ctx) {
     joined: true,
     leader: { peerId: pairing.instanceId, name: pairing.name ?? null },
     workGroup: ctx.workGroup.status(),
+    // M14：身份回显，同 wg_create —— 本次入组用的是哪个身份（identity: "new" 时是新身份）。
+    identity: { instanceId: ctx.identity.instanceId, name: ctx.identity.displayName },
   });
 }
 
@@ -1152,7 +1174,7 @@ async function toolReport(input, ctx) {
  *     stages: { snapshot, append, last }, summary() -> { summaryText, stats }, stageClose({ stageName, nextStage }),
  *     self: { port, listening, reason }, now?: () => number,
  *     protocolVersion?: string,
- *     groups?: { multi, current, list(), use(selector), view(selector), memberSlot(workGroupId) },
+ *     groups?: { multi, current, list(), use(selector), view(selector), memberSlot(workGroupId, instanceId) },
  *     log?: (line: string) => void }
  * Everything that talks to the network returns a Promise; the rest returns its result directly.
  */
@@ -1511,10 +1533,18 @@ function fallbackTaskCounts(ctx) {
   return { total: tasks?.total ?? 0, byStatus: tasks?.byStatus ?? {} };
 }
 
-/** The wg_groups answer without a groups view: this one group, or nothing. */
+/**
+ * The wg_groups answer without a groups view: this one group, or nothing. M14（PLAN §6.9 设计
+ * 5）：行也带身份 —— 没有 groups 视图的 context 只有唯一一个组，跑的就是主身份；ctx.identity
+ * 缺字段（老形状的手造 context）就不加该键，行形状照旧。
+ */
 function fallbackGroupsListing(ctx) {
   const view = typeof ctx.workGroup?.status === "function" ? ctx.workGroup.status() : null;
   if (!view) return { current: null, multi: false, groups: [] };
+  const identity =
+    ctx.identity && typeof ctx.identity.instanceId === "string" && typeof ctx.identity.displayName === "string"
+      ? { instanceId: ctx.identity.instanceId, name: ctx.identity.displayName, primary: true }
+      : null;
   return {
     current: typeof view.workGroupId === "string" ? view.workGroupId : null,
     multi: false,
@@ -1524,6 +1554,7 @@ function fallbackGroupsListing(ctx) {
         name: view.projectName,
         role: view.role,
         current: true,
+        ...(identity ? { identity } : {}),
         members: fallbackMemberCounts(ctx, view),
         tasks: fallbackTaskCounts(ctx),
       },
