@@ -400,7 +400,7 @@ B(需要)          leader                     A(持有)
 - **A1 核心组合层**：`lib/group-registry.mjs`（新）、`lib/wg-runtime.mjs`（`shared`、配对码带组）、`lib/pair-store.mjs`、`mcp/peer-server.mjs`（解析器）、`lib/instance.mjs`（登记表接线、`callTool(name, args, scope)` 路由、槽位生命周期）。
 - **A2 工具面**：`mcp/protocol.mjs`（`group` 入参、`wg_groups` / `wg_use`、`wg_status` 追加、建组/入组的槽位语义）。
 - **A3 唤醒**：租约、契约带组、`wake.json` 继承。
-- **B DSH 会话域**（视调查①）：工具 `execute` 拿到调用方会话 id 时，按会话记当前组。
+- **B DSH 会话域**：DSH 调工具的写法是 `tool.execute(exec.arguments, exec)`，第二参里 `exec.agent.id` 即调用方会话 id（静态读码已证实，`@deepseek-ai/dsh-tools` 0.2.2-rc.5 `lib/pipeline.js:477`；待真机验证）。插件面把它作为调用域传入，当前组按会话记。
 - **C 收尾**：面板组切换、多进程 e2e 脚本（两个节点互为 leader/member）、真实状态目录副本的兼容检查、INSTALL / HANDOVER。
 
 **验收**：旧用例零改动全绿；`test/multi-group.test.mjs`；e2e 脚本跑通「A 领导 G1 + B 入 G1 → B 领导 G2 + A 入 G2 → 双向派工与复命 → wg_groups / wg_use → 两节点重启后槽位仍在 → 解散 G2 后 A 回到单组」；用真实 `~/.lan-peer-mcp` 与 `~/.lan-peer-mcp-dsh` 的副本各起一个实例，`wg_status` 与现网一致。真机验收（需用户重启 ZCode 与 DSH）留待用户回来。
